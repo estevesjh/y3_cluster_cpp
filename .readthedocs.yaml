@@ -1,4 +1,5 @@
-# Read the Docs configuration (private project on RTD for Business).
+# Read the Docs configuration (public project on Read the Docs Community:
+# https://y3-cluster-cpp.readthedocs.io).
 # Docs: https://docs.readthedocs.io/en/stable/config-file/v2.html
 version: 2
 

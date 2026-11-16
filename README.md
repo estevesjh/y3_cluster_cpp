@@ -14,9 +14,11 @@ run-management configurations in sibling repositories.
 
 ## Documentation
 
+[![Documentation Status](https://app.readthedocs.org/projects/y3-cluster-cpp/badge/?version=latest)](https://y3-cluster-cpp.readthedocs.io/en/latest/)
+
 Full technical documentation (scientific model, numerical recipes,
-module reference, validation) lives under `docs/source/` and is hosted as
-a private Read the Docs project. To build it locally:
+module reference, validation) lives under `docs/source/` and is hosted at
+**https://y3-cluster-cpp.readthedocs.io/**. To build it locally:
 
 ```bash
 python3 -m venv ~/venvs/y3docs && source ~/venvs/y3docs/bin/activate
