@@ -129,6 +129,18 @@ class PrjParams:
         return tables[table]()
 
     @classmethod
+    def from_file(cls, path: str) -> "PrjParams":
+        """Kernel table from a text file with 9 columns
+        ``z a_tau b_tau a_mu b_mu a_sig b_sig a_fprj b_fprj`` (one row per z knot),
+        e.g. a recalibration on a simulation (mock_cluster_buzzard/Arwa/fit_plob_kernel_C26.py)."""
+        t = np.loadtxt(path, ndmin=2)
+        if t.shape[1] != 1 + len(COEFF_NAMES):
+            raise ValueError(f"PrjParams.from_file: expected {1 + len(COEFF_NAMES)} columns "
+                             f"(z + {COEFF_NAMES}), got {t.shape[1]} in {path}")
+        return cls(z=_arr(t[:, 0]),
+                   **{k: _arr(t[:, i + 1]) for i, k in enumerate(COEFF_NAMES)})
+
+    @classmethod
     def default(cls) -> "PrjParams":
         """The HOD table (kept so existing callers keep working)."""
         return cls.hod()
@@ -355,8 +367,14 @@ class PrjParams:
 # CosmoSIS module shim: replaces src/modules/plob_ltr_loader/plob_ltr_loader.py
 # ---------------------------------------------------------------------------
 def setup(options):
-    """``table = hod`` (default) or ``lognormal`` in the module's ini section."""
+    """``table = hod`` (default) or ``lognormal`` in the module's ini section.
+    ``table_file = <path>`` (optional) loads the coefficients from a 9-column text
+    table instead (see :meth:`PrjParams.from_file`) and overrides ``table``."""
     from cosmosis.datablock import option_section
+    path = options.get_string(option_section, "table_file", default="")
+    if path:
+        print(f"[prj_params] P(lob|ltr,z) kernel from file {path}")
+        return PrjParams.from_file(path)
     table = options.get_string(option_section, "table", default="hod")
     return PrjParams.named(table)
 

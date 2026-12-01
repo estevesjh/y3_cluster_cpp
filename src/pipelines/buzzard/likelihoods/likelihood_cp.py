@@ -123,6 +123,31 @@ def setup(options):
     config["shear_max_section"] = options.get_string(
         option_section, "shear_max_section", default="")
 
+    # Optional boost-factor dilution (apply_boost = T): the data vector is the raw,
+    # boost-uncorrected shear, Delta_Sigma_obs = Delta_Sigma / B(R), so the theory is
+    # divided by the same B(R), read per (bin, R) from the data file key "boost_B"
+    # (same layout as data_Shear). Default F: no change to existing runs.
+    config["boost_B"] = None
+    if bool(options.get_bool(option_section, "apply_boost", default=False)):
+        if "boost_B" not in vec.files:
+            raise ValueError(f"likelihood_cp: apply_boost = T but {fname} has no 'boost_B'")
+        config["boost_B"] = np.asarray(vec["boost_B"], dtype=float).ravel()
+        if config["boost_B"].shape != data_shear.shape:
+            raise ValueError("likelihood_cp: boost_B must have the shape of data_Shear")
+        print(f"[likelihood_cp] apply_boost: theory shear divided by boost_B "
+              f"(range {config['boost_B'].min():.3f} - {config['boost_B'].max():.3f})")
+
+    # Optional multiplicative shear bias (apply_shear_m = T): the measured profiles carry
+    # gamma_meas = (1 + m) gamma_true (no m correction baked in, e.g. Johnny's DES Y1 xpipe
+    # profiles), so the theory is multiplied by (1 + m), m read from the values section
+    # [shear_calibration_parameters] m (e.g. Gaussian prior 0.012 +- 0.013 for Y1).
+    # Default F: no change to existing runs.
+    config["apply_shear_m"] = bool(options.get_bool(option_section, "apply_shear_m",
+                                                    default=False))
+    if config["apply_shear_m"]:
+        print("[likelihood_cp] apply_shear_m: theory shear multiplied by "
+              "(1 + shear_calibration_parameters--m)")
+
     # Optional shear scale cut (the Buzzard scale-split runs): keep only
     # radii with shear_r_min <= r_perp <= shear_r_max [cMpc/h]. The full
     # shear vector is loaded and validated first, then cut; the dense
@@ -141,6 +166,32 @@ def setup(options):
         default="0.20000 0.28599 0.40896 0.58480 0.83625 "
                 "1.19581 1.70998 2.44521 3.49658 5.00000").split()])
     keep_r = (r_grid >= shear_r_min) & (r_grid <= shear_r_max)
+
+    # Optional data-radius mode (data file key "shear_R_data", shape (12, n_d) in cMpc/h):
+    # the data stay on their own measured radii (e.g. DES Y1 xpipe bins, which differ per
+    # z bin in comoving units), and the theory, computed on the r_perp grid above, is
+    # log-log interpolated onto each bin's radii. Avoids interpolating the data, which
+    # makes a jackknife covariance singular when the data have fewer radii than the grid.
+    # Select the radii when building the data file; shear_r_min/max must stay unset.
+    config["shear_R_data_interp"] = None
+    if "shear_R_data" in vec.files:
+        Rd = np.asarray(vec["shear_R_data"], dtype=float)
+        if Rd.ndim != 2 or Rd.shape[0] != _NC_N_BINS or Rd.size != data_shear.size:
+            raise ValueError("likelihood_cp: shear_R_data must have shape (12, n) "
+                             "matching data_Shear")
+        if shear_r_min > 0.0 or np.isfinite(shear_r_max):
+            raise ValueError("likelihood_cp: with shear_R_data, select the radii in the "
+                             "data file; do not set shear_r_min/shear_r_max")
+        lr, ld = np.log(r_grid), np.log(Rd)
+        if ld.min() < lr[0] - 1e-9 or ld.max() > lr[-1] + 1e-9:
+            raise ValueError("likelihood_cp: shear_R_data outside the r_perp grid "
+                             f"[{r_grid[0]}, {r_grid[-1]}]")
+        j = np.clip(np.searchsorted(lr, ld) - 1, 0, lr.size - 2)
+        config["shear_R_data_interp"] = (j, (ld - lr[j]) / (lr[j + 1] - lr[j]))
+        config["shear_n_r"] = r_grid.size
+        keep_r = np.ones(r_grid.size, dtype=bool)
+        print(f"[likelihood_cp] data-radius mode: theory interpolated onto "
+              f"{Rd.shape[1]} radii per bin")
     config["shear_cut_active"] = not keep_r.all()
     if config["shear_cut_active"] and config["shear_n_r"] != r_grid.size:
         raise ValueError(
@@ -180,7 +231,7 @@ def setup(options):
         print(f"[likelihood_cp] shear rho_m(z) factor (1+z)^{z_power} "
               f"with z_bins={zreps.tolist()}")
     else:
-        config["shear_1pz_factor"] = np.ones(data_shear.size)
+        config["shear_1pz_factor"] = np.ones(_NC_N_BINS * config["shear_n_r"])
 
     expected = [("NC", _NC_N_BINS), ("Shear", data_shear.size)]
     for name, expected_n in expected:
@@ -305,6 +356,15 @@ def execute(block, config):
     # model; scale-cut to match the data when shear_r_min/max is set.
     Shear_theory = _shear_theory(block, config)
     Shear_theory = Shear_theory * config["shear_1pz_factor"]   # rho_m(z) (1+z)^p
+    if config["shear_R_data_interp"] is not None:              # theory -> data radii
+        j, t = config["shear_R_data_interp"]
+        lth = np.log(np.maximum(Shear_theory.reshape(_NC_N_BINS, -1), 1e-300))
+        b = np.arange(_NC_N_BINS)[:, None]
+        Shear_theory = np.exp((1.0 - t) * lth[b, j] + t * lth[b, j + 1]).ravel()
+    if config["apply_shear_m"]:                                # multiplicative shear bias
+        Shear_theory = Shear_theory * (1.0 + block["shear_calibration_parameters", "m"])
+    if config["boost_B"] is not None:                          # boost dilution (apply_boost)
+        Shear_theory = Shear_theory / config["boost_B"]
     if config["shear_cut_active"]:
         Shear_theory = Shear_theory[config["shear_mask"]]
     delta_Shear = _residual(config["data_Shear"], Shear_theory, log_space)
