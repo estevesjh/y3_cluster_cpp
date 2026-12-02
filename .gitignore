@@ -1040,3 +1040,8 @@ plans/
 Methods/
 y3_cluster_cpp/
 Obsidian/
+data/y1_real/
+chains/
+*_test/
+paper_baseline/logs/
+
