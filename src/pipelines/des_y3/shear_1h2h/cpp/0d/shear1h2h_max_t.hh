@@ -165,6 +165,7 @@ public:
     , n_aperture_(cfg.has_val(module_label(), "n_aperture")
                     ? cfg.view<int>(module_label(), "n_aperture") : 32)
     , mis_enabled_(read_bool_opt(cfg, module_label(), "miscentering", false))
+    , reduced_shear_enabled_(read_bool_opt(cfg, module_label(), "reduced_shear", false))
   {
     y3_pipelines::gl_nodes(lnm_lo_, lnm_hi_, N_lnm_, lnm_x_, lnm_w_);
     z_x_ = z_rule_.xs();   // global nodes until the first sample
@@ -180,6 +181,15 @@ public:
       throw std::invalid_argument("Shear1h2hMax: unknown profile_method");
     if (cfg.has_val(module_label(), "r_perp"))  // wall radii, tabulated per sample
       wall_radii_ = get_vector_double(cfg, module_label(), "r_perp");
+    if (reduced_shear_enabled_) {
+      if (!cfg.has_val(module_label(), "scrit_inv_bins"))
+        throw std::invalid_argument(
+          "Shear1h2hMax: reduced_shear = T requires scrit_inv_bins");
+      scrit_inv_input_ = get_vector_double(cfg, module_label(), "scrit_inv_bins");
+      if (scrit_inv_input_.empty())
+        throw std::invalid_argument(
+          "Shear1h2hMax: scrit_inv_bins is empty");
+    }
     if (mis_enabled_) {
       if (wall_radii_.empty())
         throw std::runtime_error("Shear1h2hMax: miscentering requires r_perp");
@@ -189,6 +199,10 @@ public:
           profile_method_ == "gauss_legendre")
         throw std::invalid_argument(
           "Shear1h2hMax: mis_method = cuhre requires profile_method = piecewise_approx");
+      if (reduced_shear_enabled_ &&
+          mis_->method() == y3_cluster::Miscentering::Method::cuhre)
+        throw std::invalid_argument(
+          "Shear1h2hMax: reduced_shear = T is not supported with mis_method = cuhre");
     }
   }
 
@@ -230,13 +244,32 @@ public:
     int const n_bins = y3_pipelines::n_bins_from_block(s);
     n_bins_ = static_cast<std::size_t>(n_bins);
     w2d_.assign(n_bins_ * N_lnm_ * N_z_, 0.0);
+    w_norm_.assign(n_bins_, 0.0);
     for (int b = 0; b != n_bins; ++b) {
       auto const S = z_rule_.tabulate(s, b, lnm_x_);
+      double norm = 0.0;
       for (std::size_t k = 0; k != N_lnm_; ++k)
-        for (std::size_t q = 0; q != N_z_; ++q)
-          w2d_[(b * N_lnm_ + k) * N_z_ + q] =
-            lnm_w_[k] * zfac[q] * hmf(lnm_x_[k], z_x_[q]) *
-            S[k * N_z_ + q];
+        for (std::size_t q = 0; q != N_z_; ++q) {
+          double const w =
+            lnm_w_[k] * zfac[q] * hmf(lnm_x_[k], z_x_[q]) * S[k * N_z_ + q];
+          w2d_[(b * N_lnm_ + k) * N_z_ + q] = w;
+          norm += w;
+        }
+      w_norm_[b] = norm;
+    }
+
+    scrit_inv_bins_.clear();
+    if (reduced_shear_enabled_) {
+      if (scrit_inv_input_.size() == n_bins_) {
+        scrit_inv_bins_ = scrit_inv_input_;
+      } else if (scrit_inv_input_.size() * 4 == n_bins_) {
+        scrit_inv_bins_.resize(n_bins_);
+        for (std::size_t b = 0; b != n_bins_; ++b)
+          scrit_inv_bins_[b] = scrit_inv_input_[b / 4];
+      } else {
+        throw std::invalid_argument(
+          "Shear1h2hMax: scrit_inv_bins size must match n_bins or n_bins/4");
+      }
     }
 
     if (profile_method_ == "gauss_legendre")
@@ -260,9 +293,14 @@ public:
     double const acc_cen = (profile_method_ == "gauss_legendre")
                              ? evaluate_gauss_legendre(w2, b, R, lob)
                              : evaluate_piecewise(w2, b, R, lob);
-    if (!mis_)
-      return {acc_cen};
-    return {mis_->apply(acc_cen, mis_->evaluate(b, R))};
+    double const d_tot = mis_ ? mis_->apply(acc_cen, mis_->evaluate(b, R)) : acc_cen;
+    if (!reduced_shear_enabled_)
+      return {d_tot};
+    double const s_cen = evaluate_sigma_cen(w2, b, R, lob);
+    double const s_tot = mis_ ? mis_->apply(s_cen, mis_->evaluate_sigma(b, R)) : s_cen;
+    double const sigma_avg = (w_norm_[b] > 0.0) ? (s_tot / w_norm_[b]) : 0.0;
+    double const kappa = std::min(sigma_avg * scrit_inv_bins_[b], 0.9);
+    return {d_tot / (1.0 - kappa)};
   }
 
   static char const* module_label() { return "Shear1h2hMax"; }
@@ -304,18 +342,18 @@ private:
     auto const delta_gap_1 = y3_cluster::make_Interp2D(
       s, "haloModel", "lnM", "z", "delta_gap_1");
     std::optional<y3_cluster::Interp2D> delta_gap_0;
-    if (bsel_enabled_ || mis_enabled_)
+    if (bsel_enabled_ || mis_enabled_ || reduced_shear_enabled_)
       delta_gap_0.emplace(y3_cluster::make_Interp2D(
         s, "haloModel", "lnM", "z", "delta_gap_0"));
-    // Miscentering: Sigma_max from the Sigma tables as natural cubic splines
-    // in ln r through the r_sigma knots — one per lnM node (Sigma_1h) and
-    // one per z node (Sigma_hh), the knot values interpolated in lnM / z
-    // only — and the core disk below r_core = r_sigma[0] from
+    // Miscentering & reduced shear: Sigma_max from the Sigma tables as natural
+    // cubic splines in ln r through the r_sigma knots — one per lnM node
+    // (Sigma_1h) and one per z node (Sigma_hh), the knot values interpolated in
+    // lnM / z only — and the core disk below r_core = r_sigma[0] from
     // haloModel/m2d_core (Msun/h).
     spl_nfw_.clear();
     spl_hh_.clear();
     std::optional<y3_cluster::Interp2D> m2d_core;
-    if (mis_enabled_) {
+    if (mis_enabled_ || reduced_shear_enabled_) {
       auto const sigma_nfw = y3_cluster::make_Interp2D(
         s, "haloModel", "r_sigma", "lnM", "Sigma_nfw");
       auto const sigma_hh = make_sanitized_table(s, "Sigma_hh");
@@ -564,6 +602,68 @@ private:
     return acc;
   }
 
+  // Stacked centred surface density Sigma_cen(b, R), Bsel-weighted when on.
+  // Used by reduced_shear = T to form kappa(R) = <Sigma(R)> * scrit_inv_bins[b].
+  double
+  evaluate_sigma_cen(double const* w2, int b, double R, double lob) const
+  {
+    std::vector<double> b_q(N_z_, 1.0);
+    BselWall const* T = nullptr;
+    if (profile_method_ != "gauss_legendre" && !bsel_wall_.empty()) {
+      auto const it = std::find(wall_radii_.begin(), wall_radii_.end(), R);
+      if (it != wall_radii_.end())
+        T = &bsel_wall_[static_cast<std::size_t>(b) * wall_radii_.size() +
+                        static_cast<std::size_t>(it - wall_radii_.begin())];
+    }
+    if (T) {
+      b_q = T->b_R;
+    } else if (bsel_op_) {
+      auto const& model = bsel_op_->model();
+      for (std::size_t q = 0; q != N_z_; ++q)
+        b_q[q] = model(R, b, lob, z_x_[q]);
+    }
+
+    if (profile_method_ == "gauss_legendre") {
+      std::vector<double> local;
+      double const* sig0 = nullptr;
+      auto const it = std::find(wall_radii_.begin(), wall_radii_.end(), R);
+      if (it != wall_radii_.end()) {
+        sig0 = gl_sigma_[static_cast<std::size_t>(it - wall_radii_.begin())].data();
+      } else {
+        gl_op_->surface_density_grid(R, lnm_x_, z_x_, local);
+        sig0 = local.data();
+      }
+      double acc = 0.0;
+      for (std::size_t k = 0; k != N_lnm_; ++k) {
+        double const* wrow = w2 + k * N_z_;
+        double const* srow = sig0 + k * N_z_;
+        for (std::size_t q = 0; q != N_z_; ++q)
+          acc += wrow[q] * b_q[q] * srow[q];
+      }
+      return acc;
+    }
+
+    double acc = 0.0;
+    if (R < r_core_) {
+      for (std::size_t k = 0; k != N_lnm_; ++k) {
+        double const* wrow = w2 + k * N_z_;
+        for (std::size_t q = 0; q != N_z_; ++q)
+          acc += wrow[q] * b_q[q] * sigma_core_kq_[k * N_z_ + q];
+      }
+      return acc;
+    }
+    std::vector<double> one(N_lnm_), two(N_z_);
+    for (std::size_t k = 0; k != N_lnm_; ++k) one[k] = spl_nfw_[k](R);
+    for (std::size_t q = 0; q != N_z_; ++q) two[q] = spl_hh_[q](R);
+    for (std::size_t k = 0; k != N_lnm_; ++k) {
+      double const* wrow = w2 + k * N_z_;
+      for (std::size_t q = 0; q != N_z_; ++q)
+        acc += wrow[q] * b_q[q] *
+               surface_density_value(R, one[k], two[q], k * N_z_ + q);
+    }
+    return acc;
+  }
+
   // ---- miscentering -----------------------------------------------------
   //
   // y3_cluster::Miscentering (systematics/miscentering/Miscentering.hh)
@@ -697,7 +797,9 @@ private:
   std::string profile_method_;  // piecewise_approx | gauss_legendre
   std::size_t n_los_, n_aperture_;
   bool mis_enabled_;
+  bool reduced_shear_enabled_;
   std::vector<double> lnm_x_, lnm_w_, z_x_, z_w_, lob_centers_;
+  std::vector<double> scrit_inv_input_, scrit_inv_bins_, w_norm_;
 
   std::optional<y3_cluster::Interp2D> dsigma_nfw_, dsigma_hh_;
   std::optional<y3_cluster::Interp2D> sigma_bar_nfw_, sigma_bar_hh_;

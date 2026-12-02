@@ -103,6 +103,9 @@ namespace {
     bool sigma_bar = false;
     // xi_nl section + concentration/rho_m_ref (profile_method = gauss_legendre).
     bool xi = false;
+    // Sigma_nfw / Sigma_hh / m2d_core / delta_gap_0 on 4-knot r_sigma (reduced_shear / miscentering).
+    bool sigma = false;
+    int n_bins = 2;
   };
 
   cosmosis::DataBlock
@@ -182,32 +185,50 @@ namespace {
       s.put_val("sel_function", "z", std::vector<double>{ZT_LO, ZT_HI});
     if (keep("sel_function", "S_stack")) {
       std::vector<double> s_stack;
-      for (double c : {2.0, 3.5})
+      for (int b = 0; b != o.n_bins; ++b) {
+        double const c = (o.n_bins == 2) ? (b == 0 ? 2.0 : 3.5) : (1.0 + 0.25 * b);
         for (int i = 0; i != 4; ++i) s_stack.push_back(c);
+      }
       s.put_val("sel_function", "S_stack",
-                cosmosis::ndarray<double>(s_stack, {2, 2, 2}));
+                cosmosis::ndarray<double>(
+                  s_stack, {static_cast<std::size_t>(o.n_bins), 2, 2}));
     }
 
     // haloModel: r_sigma x lnM for dSigma_nfw, lnM x z for bias and the
     // piecewise terms, r_sigma x z for dSigma_hh.
+    std::vector<double> const r_sig =
+      o.sigma ? std::vector<double>{0.05, 0.5, 2.0, 10.0}
+              : std::vector<double>{0.05, 10.0};
+    std::size_t const nr = r_sig.size();
     if (keep("haloModel", "r_sigma"))
-      s.put_val("haloModel", "r_sigma", std::vector<double>{0.05, 10.0});
+      s.put_val("haloModel", "r_sigma", r_sig);
     if (keep("haloModel", "lnM"))
       s.put_val("haloModel", "lnM", std::vector<double>{28.0, 37.0});
     if (keep("haloModel", "z"))
       s.put_val("haloModel", "z", std::vector<double>{0.0, 1.0});
-    if (keep("haloModel", "dSigma_nfw"))
+    if (keep("haloModel", "dSigma_nfw")) {
+      std::vector<double> ds1h;
+      for (int m = 0; m != 2; ++m)
+        for (double r : r_sig) ds1h.push_back(dsig_1h(r));
       s.put_val("haloModel", "dSigma_nfw",
-                cosmosis::ndarray<double>(
-                  std::vector<double>{dsig_1h(0.05), dsig_1h(10.0),
-                                      dsig_1h(0.05), dsig_1h(10.0)},
-                  {2, 2}));
+                cosmosis::ndarray<double>(ds1h, {2, nr}));
+    }
     if (keep("haloModel", "bias"))
       s.put_val("haloModel", "bias", const_table(2.0));
     if (keep("haloModel", "dSigma_hh")) {
       double const nan_d = std::numeric_limits<double>::quiet_NaN();
+      std::vector<double> dshh(2 * nr, o.hh_nan ? nan_d : o.hh_amp);
       s.put_val("haloModel", "dSigma_hh",
-                const_table(o.hh_nan ? nan_d : o.hh_amp));
+                cosmosis::ndarray<double>(dshh, {2, nr}));
+    }
+    if (o.sigma) {
+      s.put_val("haloModel", "Sigma_nfw",
+                cosmosis::ndarray<double>(std::vector<double>(2 * nr, 10.0), {2, nr}));
+      s.put_val("haloModel", "Sigma_hh",
+                cosmosis::ndarray<double>(std::vector<double>(2 * nr, 2.0), {2, nr}));
+      if (keep("haloModel", "delta_gap_0"))
+        s.put_val("haloModel", "delta_gap_0", const_table(GAP_0));
+      s.put_val("haloModel", "m2d_core", const_table(1.0e11));
     }
     if (keep("haloModel", "r_trans"))
       s.put_val("haloModel", "r_trans", const_table(R_TRANS));
@@ -728,4 +749,109 @@ TEST_CASE("Shear1h2hMax gauss_legendre precision: default nodes vs doubled nodes
       CHECK(v1 == Approx(v2).epsilon(PRECISION_GL));
     }
   WARN("GL 64/32 vs 128/64: max |rel diff| = " << worst);
+}
+
+TEST_CASE("Shear1h2hMax reduced_shear: validation, zero limit, formula, and 0.9 cap")
+{
+  char const* label = Shear1h2hMax::module_label();
+
+  auto make_rs_sample = []() {
+    return make_sample_block(
+      SampleOpts{/*hh_amp=*/1.5, /*hh_nan=*/false, /*sigma_bar=*/false,
+                 /*xi=*/false, /*sigma=*/true, /*n_bins=*/12});
+  };
+
+  // 1. Contract checks: missing/empty/wrong-length scrit_inv_bins and cuhre + reduced_shear.
+  {
+    auto cfg_missing = make_cfg_block();
+    cfg_missing.put_val(label, "reduced_shear", 1);
+    CHECK_THROWS_AS(Shear1h2hMax{cfg_missing}, std::invalid_argument);
+
+    auto cfg_empty = cfg_missing;
+    cfg_empty.put_val(label, "scrit_inv_bins", std::vector<double>{});
+    CHECK_THROWS_AS(Shear1h2hMax{cfg_empty}, std::invalid_argument);
+
+    auto cfg_cuhre = cfg_missing;
+    cfg_cuhre.put_val(label, "scrit_inv_bins", std::vector<double>{1e-3, 1e-3, 1e-3});
+    cfg_cuhre.put_val(label, "r_perp", R_QUERY);
+    cfg_cuhre.put_val(label, "miscentering", 1);
+    cfg_cuhre.put_val(label, "mis_method", std::string("cuhre"));
+    CHECK_THROWS_AS(Shear1h2hMax{cfg_cuhre}, std::invalid_argument);
+
+    auto cfg_bad_len = cfg_missing;
+    cfg_bad_len.put_val(label, "scrit_inv_bins", std::vector<double>{1e-3, 2e-3});
+    Shear1h2hMax mod_bad(cfg_bad_len);
+    auto s12 = make_rs_sample();
+    CHECK_THROWS_AS(mod_bad.set_sample(s12), std::invalid_argument);
+  }
+
+  auto s12 = make_rs_sample();
+  auto cfg_lin = make_cfg_block();
+  Shear1h2hMax mod_lin(cfg_lin);
+  mod_lin.set_sample(s12);
+
+  // 2. scrit_inv_bins = {0, 0, 0} matches reduced_shear = F to machine precision.
+  {
+    auto cfg_zero = make_cfg_block();
+    cfg_zero.put_val(label, "reduced_shear", 1);
+    cfg_zero.put_val(label, "scrit_inv_bins", std::vector<double>{0.0, 0.0, 0.0});
+    Shear1h2hMax mod_zero(cfg_zero);
+    mod_zero.set_sample(s12);
+    for (int b = 0; b != 12; ++b)
+      for (double R : R_QUERY) {
+        auto const pt = Shear1h2hMax::grid_point_t{static_cast<double>(b), R};
+        CHECK(mod_zero.evaluate(pt)[0] ==
+              Approx(mod_lin.evaluate(pt)[0]).epsilon(1e-14));
+      }
+  }
+
+  // 3. Nonzero scrit_inv_bins matches d_tot / (1 - min(<Sigma> * scrit_inv, 0.9)).
+  {
+    std::vector<double> const sc3{1.0e-3, 2.0e-3, 3.0e-3};
+    std::vector<double> sc12;
+    for (double v : sc3)
+      for (int i = 0; i != 4; ++i) sc12.push_back(v);
+
+    auto cfg_3 = make_cfg_block();
+    cfg_3.put_val(label, "reduced_shear", 1);
+    cfg_3.put_val(label, "scrit_inv_bins", sc3);
+    auto cfg_12 = make_cfg_block();
+    cfg_12.put_val(label, "reduced_shear", 1);
+    cfg_12.put_val(label, "scrit_inv_bins", sc12);
+    Shear1h2hMax mod_3(cfg_3), mod_12(cfg_12);
+    mod_3.set_sample(s12);
+    mod_12.set_sample(s12);
+
+    auto expected_sigma = [](double R) {
+      if (R >= R_TRANS) return 2.0 * 2.0;  // bias * Sigma_hh
+      double const rr = R / R_TRANS;
+      return 10.0 + GAP_0 + 2.0 * GAP_1 * (1.0 - rr * rr);
+    };
+
+    for (int b = 0; b != 12; ++b)
+      for (double R : R_QUERY) {
+        auto const pt = Shear1h2hMax::grid_point_t{static_cast<double>(b), R};
+        double const d_tot = mod_lin.evaluate(pt)[0];
+        double const kappa = std::min(expected_sigma(R) * sc3[b / 4], 0.9);
+        double const expected = d_tot / (1.0 - kappa);
+        INFO("bin " << b << " R " << R);
+        CHECK(mod_3.evaluate(pt)[0] == Approx(expected).epsilon(1e-12));
+        CHECK(mod_12.evaluate(pt)[0] == Approx(mod_3.evaluate(pt)[0]).epsilon(1e-14));
+      }
+  }
+
+  // 4. Huge scrit_inv_bins triggers the 0.9 kappa safety cap -> 10 * d_tot.
+  {
+    auto cfg_cap = make_cfg_block();
+    cfg_cap.put_val(label, "reduced_shear", 1);
+    cfg_cap.put_val(label, "scrit_inv_bins", std::vector<double>{1.0e6, 1.0e6, 1.0e6});
+    Shear1h2hMax mod_cap(cfg_cap);
+    mod_cap.set_sample(s12);
+    for (int b = 0; b != 12; ++b)
+      for (double R : R_QUERY) {
+        auto const pt = Shear1h2hMax::grid_point_t{static_cast<double>(b), R};
+        CHECK(mod_cap.evaluate(pt)[0] ==
+              Approx(10.0 * mod_lin.evaluate(pt)[0]).epsilon(1e-12));
+      }
+  }
 }

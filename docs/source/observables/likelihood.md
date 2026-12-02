@@ -12,12 +12,16 @@ writes the Gaussian $\log L$ the sampler consumes.
 - Source:
   [`src/pipelines/buzzard/likelihoods/likelihood_cp.py`][likelihood_cp_src]
   (moved from `y3_buzzard/likelihood_cp.py`; sibling-repo inis that
-  still point at the old path must be updated).
+  still point at the old path must be updated), plus its self-check
+  copy `likelihood_cp_selfcheck.py`, which shares every option below and
+  adds `use_NC`, `use_Shear`, and `drop_bins` for ablation runs.
 - Loaded by CosmoSIS as a Python module; matched to the sampler by
   `likelihoods = likelihoods` in `[pipeline]`.
-- Test: `test/likelihood_cp.test.py` (`likelihood_cp_test`) — closure of
-  both shear modes and the $\mathcal B_{\rm prj}$ option on a synthetic
-  DataBlock.
+- Tests: `test/likelihood_cp.test.py` (`likelihood_cp_test`) — closure of
+  both shear modes — and `test/mcclintock19_shear_systematics.test.py` —
+  McClintock+19 multiplicative shear calibration, correlated source
+  photo-$z$ nuisance, boost dilution and covariance propagation, and
+  cosmology-dependent `xpipe` rescaling.
 
 ## Numerical framework
 
@@ -61,6 +65,67 @@ physical surface-density tilt against the Buzzard data vector, issue
 drops radii from data, theory, and covariance — the dense inverse
 covariance is cut by inverting, slicing, and re-inverting, so removed
 radii are marginalised, not conditioned.
+
+### McClintock+19 shear systematics (`likelihood_cp.py`, `likelihood_cp_selfcheck.py`)
+
+Both likelihood scripts support opt-in McClintock et al. (2019)
+multiplicative shear systematics (all `F` by default so existing runs are
+unchanged), applied in the following order between the $(1+z_j)^p$ factor
+and the radial scale cut:
+
+1. **Data-radius interpolation and `xpipe` cosmology rescaling
+   (`apply_cosmo_rescale = T`, or `shear_R_data` alone):**
+   `xpipe` measures physical $R_{\rm fid}$ and $\Delta\Sigma_{\rm xpipe}$
+   assuming a fixed flat-$\Lambda$CDM fiducial cosmology
+   $(\Omega_{m,\rm fid}, h_{\rm fid})$. Using CosmoSIS distances
+   `distances/{z, d_a}` and `cosmological_parameters/h0`, the module
+   evaluates $\chi_h(z) = h_0 (1+z) d_A(z)$ (in $h^{-1}\,\mathrm{Mpc}$)
+   and compares it to the flat-$\Lambda$CDM fiducial $\chi_{h,\rm fid}(z)$
+   at $\Omega_{m,\rm fid}$ (`cosmo_rescale_om_fid`, default `0.30`). Because
+   both `xpipe` radii (in $\mathrm{cMpc}/h$) and surface densities (in
+   $M_\odot h / \mathrm{pc}^2$ via $\Sigma_{\rm crit}^{-1} \propto \chi_l(1 - \chi_l/\chi_s)$)
+   carry $h$-scaled units, all $h / h_{\rm fid}$ factors cancel identically:
+
+   $$s_R(z) = \frac{\chi_h(z_l)}{\chi_{h,\rm fid}(z_l)}, \qquad
+   s_\Sigma(z) = \frac{\chi_h(z_l)\,[1 - \chi_h(z_l)/\chi_h(z_s)]}{\chi_{h,\rm fid}(z_l)\,[1 - \chi_{h,\rm fid}(z_l)/\chi_{h,\rm fid}(z_s)]},$$
+
+   leaving pure $\Omega_m$-dependent ratios invariant under $h_0$. The
+   theory is log-log interpolated from `shear_r_perp` onto
+   $\operatorname{clip}(\ln R_{\rm data} + \ln s_R(z), \ln r_0, \ln r_{-1})$
+   (using `.npz` key `shear_R_data` of shape `(12, n_d)` if present,
+   else `shear_r_perp`, so `apply_cosmo_rescale = T` also works together
+   with `shear_r_min`/`shear_r_max` when `shear_R_data` is absent) and
+   multiplied per $z$-bin by $s_\Sigma(z)$. If `shear_R_data` is present
+   with `apply_cosmo_rescale = F`, the theory is log-log interpolated onto
+   `shear_R_data` without rescaling ($s_R = s_\Sigma = 1$).
+2. **Multiplicative shear & correlated source photo-$z$ bias
+   (`apply_shear_m = T`, `apply_photoz_delta = T`):**
+   Following McClintock+19 Eqs. (17) and (32), each $(z, \lambda)$ bin
+   is multiplied by the 100%-correlated per-$z$-bin factor
+
+   $$\mathcal{A}_m(z) = 1 + m + \delta(z), \qquad
+   \delta(z) = \delta_{\rm mean}(z) + \delta_\sigma(z)\,u_{\rm pz},$$
+
+   where $m$ is read from `[shear_calibration_parameters] m` when
+   `apply_shear_m = T` (taken as $0$ when `F`), and `u_pz` $\sim \mathcal{N}(0, 1)$
+   is a single shared nuisance parameter read from
+   `[shear_calibration_parameters] u_pz` when `apply_photoz_delta = T`
+   ($\delta(z) = 0$ when `F`). `photoz_delta_mean` and
+   `photoz_delta_sigma` default to the three DES Y1 redshift-bin values
+   `"0.009 0.002 0.004"` and `"0.021 0.020 0.022"`.
+3. **Boost-factor dilution and covariance propagation
+   (`apply_boost = T`, `propagate_boost_cov = T`):**
+   When `apply_boost = T`, the theory shear is divided by `boost_B`
+   (read from the `.npz` file with the same shape as `data_Shear`),
+   diluting the model to match raw, boost-uncorrected measurements
+   $\Delta\Sigma_{\rm obs} = \Delta\Sigma / B(R)$. When
+   `propagate_boost_cov = T` (requires `apply_boost = T`), the boost
+   uncertainty is propagated to first order at `setup()` — before radial
+   scale cuts and the `log_space` delta-method transform — using
+   $\mathbf{s} = d_{\rm Shear} / B$: either $C_{\rm eff} = C_{\rm Shear} + \mathrm{diag}(\mathbf{s})\, C_{\rm boost}\, \mathrm{diag}(\mathbf{s})$
+   from `.npz` key `cov_boost` (`(N_shear, N_shear)`), or diagonal
+   variance $(s_i\,\sigma_{B,i})^2$ from `.npz` key `boost_err`
+   (`(N_shear,)`).
 
 Shapes are hard-asserted at setup and on every DataBlock read, so
 mismatches abort before an MCMC starts. In `log_space` mode the Gaussian
@@ -106,13 +171,28 @@ log_space = F
 | `shear_r_min`, `shear_r_max` | keep `shear_r_min ≤ R ≤ shear_r_max` | cMpc/$h$ | 0, ∞ (no cut) |
 | `shear_1pz_power` | multiply bin $j$ of shear by $(1+z_j)^p$ | — | 0 |
 | `shear_zbin_reps` | representative $z_j$ per redshift bin | — | `0.275 0.435 0.575` |
+| `apply_shear_m` | multiply theory shear by $(1 + m)$ | — | F |
+| `apply_photoz_delta` | add correlated per-$z$-bin $\delta(z) = \delta_{\rm mean}(z) + \delta_\sigma(z)\,u_{\rm pz}$ | — | F |
+| `photoz_delta_mean` | 3-entry $\delta_{\rm mean}(z)$ per $z$ bin | — | `0.009 0.002 0.004` |
+| `photoz_delta_sigma` | 3-entry $\delta_\sigma(z)$ per $z$ bin | — | `0.021 0.020 0.022` |
+| `apply_boost` | divide theory shear by `.npz` `boost_B` | — | F |
+| `propagate_boost_cov` | propagate `.npz` `cov_boost` or `boost_err` into `invcov_Shear` (requires `apply_boost = T`) | — | F |
+| `apply_cosmo_rescale` | rescale theory radii and amplitude for `xpipe` fiducial cosmology | — | F |
+| `cosmo_rescale_om_fid` | fiducial $\Omega_{m,\rm fid}$ for `apply_cosmo_rescale` | — | 0.30 |
+| `cosmo_rescale_z` | 3-entry lens redshifts $z_l$ per $z$ bin | — | `0.275 0.425 0.575` |
+| `cosmo_rescale_zsrc` | 3-entry effective source redshifts $z_s$ (overrides `.npz` `z_src_eff`) | — | `.npz` `z_src_eff`, else `0.75 0.85 0.95` |
 | `log_space` | Gaussian on $\ln(\rm obs)$ with delta method | — | F |
 | `verbose` | per-sample $\log L$ breakdown | — | F |
 
 Expected `.npz` keys: `data_NC (12,)`, `invcov_NC`, `data_Shear`,
 `invcov_Shear` — each `invcov` either 1-D (diagonal) or 2-D (dense).
-Extra keys (e.g. the embedded `fiducial_param_*` truth in the Buzzard
-file) are ignored.
+Optional `.npz` keys consumed when present or enabled: `shear_R_data`
+(shape `(12, n_d)` in cMpc/$h$ for data-radius log-log interpolation;
+incompatible with `shear_r_min`/`shear_r_max`), `z_src_eff` (3-entry
+source redshifts for `apply_cosmo_rescale`), `boost_B` (required when
+`apply_boost = T`), and `cov_boost` or `boost_err` (required when
+`propagate_boost_cov = T`). Extra keys (e.g. the embedded
+`fiducial_param_*` truth in the Buzzard file) are ignored.
 
 ## DataBlock inputs
 
@@ -122,6 +202,9 @@ file) are ignored.
 | `shear1h_gl/vals` | $N_i[\gamma_t^{1h}](R)$, count-weighted | `(N_{\rm shear},)` | `Shear1hGl` |
 | `shear_prj_gl/cl` (fallback `vals`) | $\gamma_t^{\rm prj}(R)$ clustered channel | `(N_{\rm shear},)` | `ShearPrjGl` |
 | `shear1h2h_max/vals` | $N_i[\gamma_t^{\max}](R)$ — max-model mode only | `(N_{\rm shear},)` | `Shear1h2hMax` |
+| `shear_calibration_parameters/m` | multiplicative shear bias (`apply_shear_m = T`) | scalar | values file |
+| `shear_calibration_parameters/u_pz` | unit-normal photo-$z$ nuisance (`apply_photoz_delta = T`) | scalar | values file |
+| `distances/{z, d_a}`, `cosmological_parameters/h0` | $\chi_h(z) = h_0 (1+z) d_A(z)$ (`apply_cosmo_rescale = T`) | `(N_z,)`, scalar | `cp_camb` / `GrowthFactor` |
 
 ## DataBlock outputs
 
@@ -129,10 +212,12 @@ file) are ignored.
 |---|---|---|---|
 | `likelihoods/likelihoods_like` | Gaussian $\log L$ | scalar | sampler |
 
-The boost factor $B(R)$ published by {doc}`../systematics/boost_factor`
-is **not** read by this likelihood: source dilution is a division of
-the combined theory shear that has not yet been wired into
-`likelihood_cp.py` (see that page).
+The DataBlock `boost_factor/*` section published by
+{doc}`../systematics/boost_factor` is still **not** read by this
+likelihood; instead, `likelihood_cp.py` (and `likelihood_cp_selfcheck.py`)
+reads precomputed `boost_B` and optional `cov_boost`/`boost_err` directly
+from the `.npz` data-vector file when `apply_boost = T` and
+`propagate_boost_cov = T`.
 
 [likelihood_cp_src]:
   https://github.com/estevesjh/y3_cluster_cpp/blob/master/src/pipelines/buzzard/likelihoods/likelihood_cp.py

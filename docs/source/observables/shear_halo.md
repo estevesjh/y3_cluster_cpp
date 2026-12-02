@@ -203,8 +203,36 @@ $\le 10^{-6}$; the `3d` C++/CUDA rows were re-measured on the reduced
 | `3d` | CUDA | `Shear1h3dGpu.so`; PAGANI on A100 | 32 s | 3.0e-4 (4.3e-5 vs the C++ twin) |
 | `0d` | Python | `shear1h_explicit_gl.py` — explicit fixed-GL 3-dim grid | 149 ms | 4.9e-5 |
 | `0d` | **C++ (this page)**, Python | `Shear1hGl.so` / `shear1h_gl.py` — exact redshift contraction, 1-dim GL mass sum; bitwise-equivalent to `Shear1hMisSel.so` | 9 ms (Python 74 ms) | 8.4e-4 (identity with production) |
-| `0d` | Python, C++ | `Shear1h2hMax` — traditional 3D halo-exclusion max model, centred one-halo arm, $z$-resolved 2-dim GL sum; `profile_method = piecewise_approx` (default) or `gauss_legendre` (full integral); a model option, not in the reference pipeline ({doc}`second_halo_term`) | piecewise 3 ms (Python 14 ms); GL 64/32 0.12 s (Python 0.35 s); Apple M5 | not compared with 3d (the 3d max reference keeps miscentering); piecewise within 0.43% of GL, GL 5.8e-5 node convergence |
+| `0d` | Python, C++ | `Shear1h2hMax` — traditional 3D halo-exclusion max model, $z$-resolved 2-dim GL sum; `profile_method = piecewise_approx` (default) or `gauss_legendre` (full integral), with optional `bsel`, `miscentering`, and opt-in `reduced_shear` (C++ only); a model option, not in the reference pipeline ({doc}`second_halo_term`) | piecewise 3 ms (Python 14 ms); GL 64/32 0.12 s (Python 0.35 s); Apple M5 | not compared with 3d (the 3d max reference keeps miscentering); piecewise within 0.43% of GL, GL 5.8e-5 node convergence |
 | `0d` | CUDA | `Shear1h2hMaxGpu.so` — older miscentred piecewise max model (no `profile_method`) | 8 ms | historical: agreed with the earlier miscentred C++ to 6.4e-15 |
+
+### `Shear1h2hMax` reduced shear & `Miscentering` surface-density interface
+
+In `Shear1h2hMax` (`src/pipelines/des_y3/shear_1h2h/cpp/0d/shear1h2h_max_t.hh`),
+opt-in reduced shear (`reduced_shear = T`, default `F`) requires
+`scrit_inv_bins` of length 3 (per-$z$-bin) or 12 (per-bin) in comoving
+units $\mathrm{pc}^2 / (h\,M_\odot) = h_{\rm fid}(1+z_b)^2\langle\Sigma_{\rm crit}^{-1}\rangle_{\rm phys}$.
+Matching McClintock+19 Eqs. (31)–(31b), the factor
+
+$$\mathcal{G}_b(R) = \left[1 - \min\!\left(\langle\Sigma(R)\rangle_b\,\Sigma_{\rm crit,com}^{-1},\; 0.9\right)\right]^{-1}$$
+
+is applied **outside** the $(\ln M, z)$ stacking integral and
+miscentering convolution ($\Delta\Sigma_{\rm red} = \mathcal{G}_b(R)\,d_{\rm tot}$,
+with $\langle\Sigma(R)\rangle_b = s_{\rm tot}/W_{\rm norm}[b]$).
+
+When `miscentering = T`, the stacked miscentred surface density $s_{\rm mis}$
+is supplied by [`Miscentering`][miscentering_src]
+(`src/pipelines/systematics/miscentering/Miscentering.hh`) through
+`MiscenteringOperator::surface_density_row` (which builds `LogRadialGrid`
+row weights for $\Sigma_{\rm mis}(R) = \sum_m \mathrm{row}_m\,\Sigma(r_m)$
+alongside `excess_surface_density_row`) and `Miscentering::evaluate_sigma`.
+`Miscentering::evaluate_sigma` supports `mis_method = gauss_legendre` only
+and throws `std::logic_error` for `mis_method = cuhre` (and `Shear1h2hMax`
+rejects `reduced_shear = T` with `mis_method = cuhre` with
+`std::invalid_argument`).
+
+[miscentering_src]:
+  https://github.com/estevesjh/y3_cluster_cpp/blob/master/src/pipelines/systematics/miscentering/Miscentering.hh
 
 Validators:
 `validate_fast_vs_production.py`,

@@ -93,6 +93,42 @@ def setup(options):
         print("[likelihood_cp] apply_shear_m: theory shear multiplied by "
               "(1 + shear_calibration_parameters--m)")
 
+    # Optional correlated per-z-bin source photo-z multiplicative bias (McClintock+19 Eqs. 17 & 32):
+    # A_m(z) = 1 + m + delta(z), with delta(z) = delta_mean(z) + delta_sigma(z) * u_pz,
+    # where u_pz ~ N(0, 1) is a single parameter in [shear_calibration_parameters] (100% correlated
+    # across all z and lambda bins). Default F: no change to existing runs.
+    config["apply_photoz_delta"] = bool(options.get_bool(
+        option_section, "apply_photoz_delta", default=False))
+    pz_mean = np.array([float(x) for x in options.get_string(
+        option_section, "photoz_delta_mean",
+        default="0.009 0.002 0.004").split()], dtype=float)
+    pz_sigma = np.array([float(x) for x in options.get_string(
+        option_section, "photoz_delta_sigma",
+        default="0.021 0.020 0.022").split()], dtype=float)
+    n_zbins = _NC_N_BINS // 4
+    if pz_mean.size != n_zbins or pz_sigma.size != n_zbins:
+        raise ValueError(
+            f"likelihood_cp: photoz_delta_mean/sigma must have {n_zbins} entries, "
+            f"got {pz_mean.size} and {pz_sigma.size}")
+    config["photoz_delta_mean"] = pz_mean
+    config["photoz_delta_sigma"] = pz_sigma
+    if config["apply_photoz_delta"]:
+        print("[likelihood_cp] apply_photoz_delta: A_m(z) = 1 + m + delta(z) "
+              f"mean={pz_mean.tolist()} sigma={pz_sigma.tolist()}")
+
+    # Optional boost-factor covariance propagation (propagate_boost_cov = T):
+    # first-order propagation of cov_boost or boost_err into Shear covariance
+    # before cuts / log-space transform. Default F: no change to existing runs.
+    config["propagate_boost_cov"] = bool(options.get_bool(
+        option_section, "propagate_boost_cov", default=False))
+    if config["propagate_boost_cov"]:
+        if config["boost_B"] is None:
+            raise ValueError("likelihood_cp: propagate_boost_cov = T requires apply_boost = T")
+        if "cov_boost" not in vec.files and "boost_err" not in vec.files:
+            raise ValueError(
+                f"likelihood_cp: propagate_boost_cov = T but {fname} has neither "
+                "'cov_boost' nor 'boost_err'")
+
     # Optional shear scale cut (the Buzzard scale-split runs): keep only
     # radii with shear_r_min <= r_perp <= shear_r_max [cMpc/h]. The full
     # shear vector is loaded and validated first, then cut; the dense
@@ -148,6 +184,58 @@ def setup(options):
         raise ValueError("likelihood_cp: shear scale cut removes every "
                          f"radius ({shear_r_min}, {shear_r_max})")
 
+    # Optional cosmology-dependent xpipe geometry & radial rescaling (apply_cosmo_rescale = T):
+    # xpipe measures physical R_fid and DeltaSigma_xpipe assuming fixed fiducial (Om_fid, h_fid).
+    # In comoving h-scaled units all h factors cancel, leaving pure Om-dependent ratios s_R(z) and s_Sigma(z).
+    config["apply_cosmo_rescale"] = bool(options.get_bool(
+        option_section, "apply_cosmo_rescale", default=False))
+    if config["apply_cosmo_rescale"]:
+        if config["shear_n_r"] != r_grid.size:
+            raise ValueError(
+                "likelihood_cp: apply_cosmo_rescale requires theory on the "
+                f"{r_grid.size}-point r_perp grid, got {config['shear_n_r']}")
+        om_fid = float(options.get_double(
+            option_section, "cosmo_rescale_om_fid", default=0.30))
+        zl_rescale = np.array([float(x) for x in options.get_string(
+            option_section, "cosmo_rescale_z",
+            default="0.275 0.425 0.575").split()], dtype=float)
+        if options.has_value(option_section, "cosmo_rescale_zsrc"):
+            zs_rescale = np.array([float(x) for x in options.get_string(
+                option_section, "cosmo_rescale_zsrc").split()], dtype=float)
+        elif "z_src_eff" in vec.files:
+            zs_rescale = np.asarray(vec["z_src_eff"], dtype=float).ravel()
+        else:
+            zs_rescale = np.array([0.75, 0.85, 0.95], dtype=float)
+        if zl_rescale.size != n_zbins or zs_rescale.size != n_zbins:
+            raise ValueError(
+                f"likelihood_cp: cosmo_rescale_z/zsrc must have {n_zbins} entries, "
+                f"got {zl_rescale.size} and {zs_rescale.size}")
+
+        _trapz = getattr(np, "trapezoid", None) or np.trapz
+
+        def _chi_h_fid(z_val: float) -> float:
+            zp = np.linspace(0.0, float(z_val), 2000)
+            return float(2997.92458 * _trapz(
+                1.0 / np.sqrt(om_fid * (1.0 + zp) ** 3 + (1.0 - om_fid)), zp))
+
+        chi_l_fid = np.array([_chi_h_fid(zv) for zv in zl_rescale], dtype=float)
+        chi_s_fid = np.array([_chi_h_fid(zv) for zv in zs_rescale], dtype=float)
+        Rd_rescale = (np.asarray(vec["shear_R_data"], dtype=float)
+                      if "shear_R_data" in vec.files
+                      else np.tile(r_grid, (_NC_N_BINS, 1)))
+        config["cosmo_rescale"] = {
+            "zl": zl_rescale,
+            "zs": zs_rescale,
+            "chi_l_fid": chi_l_fid,
+            "sci_geom_fid": chi_l_fid * (1.0 - chi_l_fid / chi_s_fid),
+            "lr": np.log(r_grid),
+            "log_Rd": np.log(Rd_rescale),
+        }
+        print(f"[likelihood_cp] apply_cosmo_rescale: om_fid={om_fid}, "
+              f"zl={zl_rescale.tolist()}, zs={zs_rescale.tolist()}")
+    else:
+        config["cosmo_rescale"] = None
+
     # rho_m(z) density-evolution factor on the shear theory: multiply the
     # per-bin DeltaSigma by (1+z_bin)^shear_1pz_power. The 1-halo term is
     # built with the COMOVING rho_m0 (frozen z=0, halo_model_cosmosis.py),
@@ -194,6 +282,28 @@ def setup(options):
             raise ValueError(
                 f"likelihood_cp: invcov_{name} dense has shape {ic.shape}, "
                 f"expected ({expected_n},{expected_n})")
+        if name == "Shear" and config["propagate_boost_cov"]:
+            scale = d / config["boost_B"]
+            if "cov_boost" in vec.files:
+                cov_B = np.asarray(vec["cov_boost"], dtype=float)
+                if cov_B.shape != (expected_n, expected_n):
+                    raise ValueError(
+                        f"likelihood_cp: cov_boost has shape {cov_B.shape}, "
+                        f"expected ({expected_n},{expected_n})")
+                cov_s = np.diag(1.0 / ic) if ic.ndim == 1 else np.linalg.inv(ic)
+                cov_eff = cov_s + (scale[:, None] * cov_B * scale[None, :])
+                ic = np.linalg.inv(cov_eff)
+            else:
+                boost_err = np.asarray(vec["boost_err"], dtype=float).ravel()
+                if boost_err.shape != (expected_n,):
+                    raise ValueError(
+                        f"likelihood_cp: boost_err has shape {boost_err.shape}, "
+                        f"expected ({expected_n},)")
+                if ic.ndim == 1:
+                    ic = 1.0 / (1.0 / ic + (scale * boost_err) ** 2)
+                else:
+                    cov_eff = np.linalg.inv(ic) + np.diag((scale * boost_err) ** 2)
+                    ic = np.linalg.inv(cov_eff)
         if name == "Shear" and config["shear_cut_active"]:
             m = config["shear_mask"]
             d = d[m]
@@ -335,13 +445,49 @@ def execute(block, config):
     # model; scale-cut to match the data when shear_r_min/max is set.
     Shear_theory = _shear_theory(block, config)
     Shear_theory = Shear_theory * config["shear_1pz_factor"]   # rho_m(z) (1+z)^p
-    if config["shear_R_data_interp"] is not None:              # theory -> data radii
+    if config["cosmo_rescale"] is not None:
+        cr = config["cosmo_rescale"]
+        z_d = np.asarray(block["distances", "z"], dtype=float)
+        d_a = np.asarray(block["distances", "d_a"], dtype=float)
+        h0 = float(block["cosmological_parameters", "h0"])
+        chi_h_grid = h0 * (1.0 + z_d) * d_a
+        if z_d.size >= 4:
+            from scipy.interpolate import CubicSpline
+            _cs = CubicSpline(z_d, chi_h_grid)
+            chi_l = _cs(cr["zl"])
+            chi_s = _cs(cr["zs"])
+        else:
+            chi_l = np.interp(cr["zl"], z_d, chi_h_grid)
+            chi_s = np.interp(cr["zs"], z_d, chi_h_grid)
+        s_R = chi_l / cr["chi_l_fid"]
+        s_Sigma = (chi_l * (1.0 - chi_l / chi_s)) / cr["sci_geom_fid"]
+        lr = cr["lr"]
+        ld_shifted = np.clip(
+            cr["log_Rd"] + np.log(np.repeat(s_R, 4))[:, None],
+            lr[0], lr[-1])
+        j = np.clip(np.searchsorted(lr, ld_shifted) - 1, 0, lr.size - 2)
+        t = (ld_shifted - lr[j]) / (lr[j + 1] - lr[j])
+        lth = np.log(np.maximum(Shear_theory.reshape(_NC_N_BINS, -1), 1e-300))
+        b = np.arange(_NC_N_BINS)[:, None]
+        Shear_interp = np.exp((1.0 - t) * lth[b, j] + t * lth[b, j + 1])
+        Shear_theory = (Shear_interp * np.repeat(s_Sigma, 4)[:, None]).ravel()
+    elif config["shear_R_data_interp"] is not None:            # theory -> data radii
         j, t = config["shear_R_data_interp"]
         lth = np.log(np.maximum(Shear_theory.reshape(_NC_N_BINS, -1), 1e-300))
         b = np.arange(_NC_N_BINS)[:, None]
         Shear_theory = np.exp((1.0 - t) * lth[b, j] + t * lth[b, j + 1]).ravel()
-    if config["apply_shear_m"]:                                # multiplicative shear bias
-        Shear_theory = Shear_theory * (1.0 + block["shear_calibration_parameters", "m"])
+    if config["apply_shear_m"] or config["apply_photoz_delta"]:
+        m_val = (float(block["shear_calibration_parameters", "m"])
+                 if config["apply_shear_m"] else 0.0)
+        if config["apply_photoz_delta"]:
+            u_pz = float(block["shear_calibration_parameters", "u_pz"])
+            delta_z = (config["photoz_delta_mean"]
+                       + config["photoz_delta_sigma"] * u_pz)
+            Am_bin = 1.0 + m_val + np.repeat(delta_z, 4)
+        else:
+            Am_bin = np.full(_NC_N_BINS, 1.0 + m_val)
+        n_r_curr = Shear_theory.size // _NC_N_BINS
+        Shear_theory = Shear_theory * np.repeat(Am_bin, n_r_curr)
     if config["boost_B"] is not None:                          # boost dilution (apply_boost)
         Shear_theory = Shear_theory / config["boost_B"]
     if config["shear_cut_active"]:

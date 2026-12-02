@@ -135,11 +135,28 @@ piecewise approximation (rather than a 2D pointwise maximum or sum):
    precise approximation; `profile_method = gauss_legendre` computes the
    full integral of $\xi_{\max}$ on Gauss–Legendre nodes (~1e-5
    precision at ~100× the cost; {doc}`observables/second_halo_term`).
-   $\Delta\Sigma_{1h}$ is the centred NFW profile — the max model has no
-   miscentering term.
+   By default (`miscentering = F`), $\Delta\Sigma_{1h}$ is the centred
+   NFW profile; opt-in `miscentering = T` applies gamma-kernel
+   miscentering (`mis_method = gauss_legendre | cuhre`, reading
+   `miscentering/{f_mis, tau_mis}`) to the full centred max-model
+   profile (after `Bsel` when enabled).
 
 $$\gamma_t^{\rm theory}(R \mid i) =
 N_i[\Delta\Sigma_{\max}](R)\,\langle\Sigma_{\rm crit}^{-1}\rangle / N_i[1].$$
+
+Opt-in reduced shear (`reduced_shear = T`, default `F`, C++
+`Shear1h2hMax` only) multiplies the stacked (and optionally `Bsel`- and
+miscentering-corrected) numerator $d_{\rm tot}$ by the McClintock+19
+Eqs. (31)–(31b) boost factor **outside** the $(\ln M, z)$ stacking
+integral and miscentering convolution:
+
+$$\mathcal{G}_b(R) = \left[1 - \min\!\left(\langle\Sigma(R)\rangle_b\,\Sigma_{\rm crit,com}^{-1},\; 0.9\right)\right]^{-1},$$
+
+with `scrit_inv_bins` supplied in comoving units
+$\mathrm{pc}^2 / (h\,M_\odot) = h_{\rm fid}(1+z_b)^2\langle\Sigma_{\rm crit}^{-1}\rangle_{\rm phys}$
+as a 3-entry per-$z$-bin or 12-entry per-bin vector (`gauss_legendre`
+miscentering only; `mis_method = cuhre` with `reduced_shear = T` is
+rejected).
 
 Implemented by [`Shear1h2hMax`][shear1h2h_max_src] (C++ `Shear1h2hMax.cc` / `shear1h2h_max_t.hh`
 and its Python twin `shear1h2h_max.py`, which write the same `shear1h2h_max/vals` and must
@@ -180,8 +197,9 @@ likelihood.
 
 ## Retired
 
-Reduced shear $g_t = \gamma_t/(1-\kappa)$ (denominator retired
-2026-05-11 — required for the linear 1h + prj sum), the standalone
-`prj_params` DataBlock module, the `red_shear_prj` module name, and the
-per-(bin, $R$) Cuhre `NOperatorSel*` evaluators. Inventory:
-{doc}`modules/historical`.
+Reduced shear $g_t = \gamma_t/(1-\kappa)$ in the linear $1h + {\rm prj}$
+pipeline (denominator retired 2026-05-11 — required for the linear
+1h + prj sum; `Shear1h2hMax` retains opt-in McClintock+19
+`reduced_shear = T`), the standalone `prj_params` DataBlock module, the
+`red_shear_prj` module name, and the per-(bin, $R$) Cuhre
+`NOperatorSel*` evaluators. Inventory: {doc}`modules/historical`.

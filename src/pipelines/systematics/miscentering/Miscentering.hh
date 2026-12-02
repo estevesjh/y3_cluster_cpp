@@ -308,6 +308,21 @@ public:
       add(R * t2_[j], w_ap_[j]);
   }
 
+  // (D5): row with Sigma_mis(R) = sum_m row[m] Sigma(r_m) (+ row[n]
+  // Sigma_core with a core slot), Sigma linear in ln r on `grid`.
+  void surface_density_row(double R, double sigma,
+                           LogRadialGrid const& grid,
+                           std::vector<double>& row) const
+  {
+    if (max_ring_radius(R, sigma) > grid.r_hi() * (1.0 + 1.0e-12))
+      throw std::out_of_range(
+        "MiscenteringOperator: radial grid ends below 2 R + x_max sigma");
+    row.assign(grid.row_size(), 0.0);
+    for_each_ring_node(R, sigma, [&](double r2, double w) {
+      grid.scatter(0.5 * std::log(r2), w, row.data());
+    });
+  }
+
   // (E4)
   double apply(double o_cen, double o_mis) const
   {
@@ -598,6 +613,31 @@ public:
     return acc;
   }
 
+  // Stacked miscentred surface density Sigma_mis(b, R) (gauss_legendre only).
+  double evaluate_sigma(int b, double R) const
+  {
+    if (opt_.method == Method::cuhre)
+      throw std::logic_error(
+        "Miscentering::evaluate_sigma is not supported for mis_method = cuhre");
+    std::size_t const j = static_cast<std::size_t>(b) % lob_.size();
+    auto const it = std::find(wall_.begin(), wall_.end(), R);
+    bool const on_wall = it != wall_.end();
+    std::size_t const i = static_cast<std::size_t>(it - wall_.begin());
+    std::vector<double> local;
+    double const* row = nullptr;
+    if (on_wall) {
+      row = sigma_rows_[j * wall_.size() + i].data();
+    } else {
+      op_->surface_density_row(R, sigma_[j], *grid_, local);
+      row = local.data();
+    }
+    double const* g = &g_[static_cast<std::size_t>(b) * grid_->row_size()];
+    double acc = 0.0;
+    for (std::size_t m = 0; m != grid_->row_size(); ++m)
+      acc += row[m] * g[m];
+    return acc;
+  }
+
   // O = (1 - f_mis) O_cen + f_mis O_mis
   double apply(double o_cen, double o_mis) const { return op_->apply(o_cen, o_mis); }
 
@@ -617,9 +657,12 @@ private:
     if (op_->tau_mis() != tau_cached_ || profile_.r_lo != r_lo_cached_) {
       grid_.emplace(profile_.r_lo, r_hi, opt_.n_r, core);
       rows_.assign(n_lob * n_wall, {});
+      sigma_rows_.assign(n_lob * n_wall, {});
       for (std::size_t j = 0; j != n_lob; ++j)
-        for (std::size_t i = 0; i != n_wall; ++i)
+        for (std::size_t i = 0; i != n_wall; ++i) {
           op_->excess_surface_density_row(wall_[i], sigma_[j], *grid_, rows_[j * n_wall + i]);
+          op_->surface_density_row(wall_[i], sigma_[j], *grid_, sigma_rows_[j * n_wall + i]);
+        }
       tau_cached_ = op_->tau_mis();
       r_lo_cached_ = profile_.r_lo;
     }
@@ -751,6 +794,7 @@ private:
   std::vector<double> sigma_;                     // per lob slot
   std::optional<LogRadialGrid> grid_;
   std::vector<std::vector<double>> rows_;         // L per (lob slot, wall R)
+  std::vector<std::vector<double>> sigma_rows_;   // Sigma_mis rows per (lob slot, wall R)
   double tau_cached_{std::numeric_limits<double>::quiet_NaN()};
   double r_lo_cached_{std::numeric_limits<double>::quiet_NaN()};
   std::vector<double> g_;                         // g_b[m]

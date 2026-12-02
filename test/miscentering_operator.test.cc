@@ -6,10 +6,12 @@
 //
 //   1. NfwWrightBrainerd: DeltaSigma = barSigma - Sigma closes.
 //   2. MiscenteringOperator, analytic-Sigma callback (D1)+(D2) vs the pins.
-//   3. Weight-row form (D4) == callback form on the same log-r interpolant.
+//   3. Weight-row form (D4) == callback form on the same log-r interpolant,
+//      and surface_density_row (D5) == surface_density / Miscentering::evaluate_sigma.
 //   4. Table from r_core = 1e-3 + uniform-disk core slot vs the pins.
 //   5. MiscenteringCuhre (full adaptive integral, spline input) vs the pins.
-//   6. Contract: parameter validation, DataBlock keys, grid coverage, (E4).
+//   6. Contract: parameter validation, DataBlock keys, grid coverage, (E4),
+//      and Miscentering::evaluate_sigma rejecting mis_method = cuhre.
 #include "catch2/catch.hpp"
 
 #include "cosmosis/datablock/datablock.hh"
@@ -193,6 +195,8 @@ TEST_CASE("MiscenteringOperator: contract")
   std::vector<double> row;
   CHECK_THROWS_AS(op.excess_surface_density_row(5.0, 0.15, short_grid, row),
                   std::out_of_range);
+  CHECK_THROWS_AS(op.surface_density_row(5.0, 0.15, short_grid, row),
+                  std::out_of_range);
 
   cosmosis::DataBlock s;
   CHECK_THROWS(MiscenteringOperator::from_datablock(s));
@@ -202,4 +206,71 @@ TEST_CASE("MiscenteringOperator: contract")
   auto const from_db = MiscenteringOperator::from_datablock(s);
   CHECK(from_db.f_mis() == 0.22);
   CHECK(from_db.tau_mis() == 0.17);
+}
+
+TEST_CASE("MiscenteringOperator: surface_density_row == callback and Miscentering::evaluate_sigma")
+{
+  MiscenteringOperator const op(0.22, 0.17);
+  auto sig = [](double r) { return NFW.surface_density(r); };
+
+  // Same interpolant parity (< 1e-11) and agreement with analytic NFW callback (< 1e-4).
+  LogRadialGrid const grid(1.0e-4, 2.0 * 5.0 + 20.0 * SIGMA, 1024);
+  std::vector<double> tab(grid.size());
+  for (std::size_t m = 0; m != grid.size(); ++m)
+    tab[m] = NFW.surface_density(grid.r(m));
+  double const ln_lo = std::log(grid.r_lo());
+  auto interp = [&](double r) {
+    double const u = (std::log(r) - ln_lo) / grid.dln();
+    if (!(u > 0.0)) return tab.front();
+    if (u >= static_cast<double>(grid.size() - 1)) return tab.back();
+    auto const i = static_cast<std::size_t>(u);
+    double const f = u - static_cast<double>(i);
+    return (1.0 - f) * tab[i] + f * tab[i + 1];
+  };
+  std::vector<double> row;
+  for (auto const& [R, _] : PINS) {
+    op.surface_density_row(R, SIGMA, grid, row);
+    double dot = 0.0;
+    for (std::size_t m = 0; m != row.size(); ++m) dot += row[m] * tab[m];
+    INFO("R = " << R);
+    CHECK(rel(dot, op.surface_density(R, SIGMA, interp)) < 1.0e-11);
+    CHECK(rel(dot, op.surface_density(R, SIGMA, sig)) < 1.0e-4);
+  }
+
+  // Stacked Miscentering::evaluate_sigma (gauss_legendre) matches surface_density_row
+  // and analytic NFW callback on-wall and off-wall to < 1e-4.
+  std::vector<double> const wall{0.2, 0.5848, 1.0, 2.44521, 5.0};
+  std::vector<double> const lob{52.5};
+  y3_cluster::Miscentering::Options gl_opt;
+  y3_cluster::Miscentering mis(gl_opt, wall, lob);
+  cosmosis::DataBlock s;
+  s.put_val("miscentering", "f_mis", 0.22);
+  s.put_val("miscentering", "tau_mis", 0.17);
+  double const unit_w = 1.0;
+  std::vector<double> const z_nodes{0.3};
+  y3_cluster::Miscentering::Stack const stack{1, 1, 1, &unit_w, &z_nodes, nullptr};
+  y3_cluster::Miscentering::Profile profile;
+  profile.r_lo = 1.0e-4;
+  profile.r_max = 1.0e3;
+  profile.grid = [](double r, std::vector<double>& out) { out[0] = NFW.surface_density(r); };
+  profile.at = [](double r, std::size_t, std::size_t) { return NFW.surface_density(r); };
+  mis.set_sample(s, stack, profile);
+
+  for (double R : {0.2, 0.5848, 1.0, 1.5 /* off-wall */, 2.44521, 5.0}) {
+    double const sig_mis = mis.evaluate_sigma(0, R);
+    op.surface_density_row(R, SIGMA, grid, row);
+    double dot = 0.0;
+    for (std::size_t m = 0; m != row.size(); ++m) dot += row[m] * tab[m];
+    INFO("evaluate_sigma R = " << R);
+    CHECK(rel(sig_mis, dot) < 1.0e-11);
+    CHECK(rel(sig_mis, op.surface_density(R, SIGMA, sig)) < 1.0e-4);
+  }
+
+  // mis_method = cuhre throws std::logic_error from Miscentering::evaluate_sigma.
+  cosmosis::DataBlock cuhre_cfg;
+  cuhre_cfg.put_val("sec", "mis_method", std::string("cuhre"));
+  auto const cuhre_opt = y3_cluster::Miscentering::Options::from_config(cuhre_cfg, "sec");
+  y3_cluster::Miscentering mis_cuhre(cuhre_opt, {1.0}, lob);
+  mis_cuhre.set_sample(s, stack, profile);
+  CHECK_THROWS_AS(mis_cuhre.evaluate_sigma(0, 1.0), std::logic_error);
 }
