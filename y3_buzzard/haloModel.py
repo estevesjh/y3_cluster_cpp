@@ -1,4 +1,5 @@
 import numpy as np
+from scipy.interpolate import CubicSpline
 import cluster_toolkit as ct
 from nfwModel import sigmaNFW_Analytical, deltaSigmaNFW_Analytical
 
@@ -72,13 +73,13 @@ class lensingModel(object):
         self.dSigma['1h'] = deltaSigmaNFW_Analytical(rr, mm, self.c[:,np.newaxis], rho_c=self.rhom0*(1+z)**3)/1e12
         self.sigma_bar['1h'] = self.Sigma['1h'] + self.dSigma['1h']
     
-    def second_halo_term(self, z, k, P):
+    def second_halo_term(self, z, k, P, r_xi=None, xi_mm=None):
         ## Cluster Toolkit Halo-Halo projected \Sigma and \Delta \Sigma second halo term computation
         ## It also computed the 2-point correlation function \Xi_{mm}
         # The mass and concentration are dummy values
         # The redshift is needed if the power-spectrum is non linear
         p2h = ct_2hTerm(self.omega_m, Md=1e14, cd=5, bias=1.0)
-        p2h.pk_to_dsigma(self.R, k, P, z)
+        p2h.pk_to_dsigma(self.R, k, P, z, r_xi=r_xi, xi_mm=xi_mm)
         self.Sigma['2h'] = p2h.Sigma
         self.dSigma['2h'] = p2h.dSigma
         self.sigma_bar['2h'] = p2h.sigma_bar
@@ -427,6 +428,8 @@ class ct_2hTerm(object):
         self.dSigma = None
         self.sigma_bar = None
         self.m3d = None
+        self._r_ext = None
+        self._sigma_ext = None
 
     @classmethod
     def m3d_at_r(cls, r_grid, xi_grid, rho_m=None, n_gl=5):
@@ -536,41 +539,125 @@ class ct_2hTerm(object):
         sigma_bar = 2.0 * cum / r_grid**2
         return np.interp(np.log(Rp), lnr, sigma_bar - sigma_grid)
 
-    def pk_to_sigma(self,Rp,k,pk,zvec):
-        pk = np.atleast_2d(pk)
-        assert pk.shape == (zvec.size, k.size), \
-            "P(k, z) must be (n_z, n_k) = (%d, %d), got %r" % (
-                zvec.size, k.size, pk.shape)
-        self.zvec = zvec
-        self.Sigma = np.zeros((zvec.size,Rp.size))
-        self.Xi = self.Sigma.copy()
-        self._xi_rfix = np.zeros((zvec.size, self.Rfix.size))
+    @staticmethod
+    def _make_r_ext(Rp):
+        r_min = min(1e-3, float(np.min(Rp)))
+        return np.logspace(np.log10(r_min), np.log10(float(np.max(Rp))), 256)
 
+    def _extract_xi_rfix(self, r_xi, xi_mm, n_z):
+        r_xi_arr = np.asarray(r_xi, dtype=float)
+        xi_2d = np.atleast_2d(np.asarray(xi_mm, dtype=float))
+        if xi_2d.shape != (n_z, r_xi_arr.size):
+            raise ValueError(
+                "xi_mm must have shape (%d, %d), got %r"
+                % (n_z, r_xi_arr.size, xi_2d.shape)
+            )
+        if r_xi_arr.size == self.Rfix.size and np.allclose(r_xi_arr, self.Rfix, rtol=1e-10, atol=0.0):
+            xi_sub = xi_2d
+        else:
+            xi_sub = None
+            if self.Rfix.size > 1 and (r_xi_arr.size - 1) % (self.Rfix.size - 1) == 0:
+                step = (r_xi_arr.size - 1) // (self.Rfix.size - 1)
+                if np.allclose(r_xi_arr[::step], self.Rfix, rtol=1e-10, atol=0.0):
+                    xi_sub = xi_2d[:, ::step]
+            if xi_sub is None:
+                if r_xi_arr[0] <= self.Rfix[0] * (1.0 + 1e-12) and r_xi_arr[-1] >= self.Rfix[-1] * (1.0 - 1e-12):
+                    ln_r_xi = np.log(r_xi_arr)
+                    ln_rfix = np.log(self.Rfix)
+                    if np.all(np.isfinite(xi_2d)):
+                        xi_sub = CubicSpline(ln_r_xi, xi_2d, axis=1)(ln_rfix)
+                    else:
+                        xi_sub = np.empty((n_z, self.Rfix.size), dtype=float)
+                        for i in range(n_z):
+                            xi_sub[i] = np.interp(ln_rfix, ln_r_xi, xi_2d[i])
+                else:
+                    return None
+        return np.ascontiguousarray(xi_sub, dtype=float)
+
+    def pk_to_sigma(self, Rp, k, pk, zvec, r_xi=None, xi_mm=None):
+        zvec = np.atleast_1d(zvec)
+        xi_sub = None
+        if r_xi is not None and xi_mm is not None:
+            xi_sub = self._extract_xi_rfix(r_xi, xi_mm, zvec.size)
+        if xi_sub is None or pk is not None:
+            if pk is not None:
+                pk = np.atleast_2d(pk)
+                assert pk.shape == (zvec.size, k.size), \
+                    "P(k, z) must be (n_z, n_k) = (%d, %d), got %r" % (
+                        zvec.size, k.size, pk.shape)
+        self.zvec = zvec
+        self.Sigma = np.zeros((zvec.size, Rp.size))
+        self.Xi = self.Sigma.copy()
+        self._xi_rfix = np.zeros((zvec.size, self.Rfix.size), dtype=float)
+
+        ln_Rp = np.log(Rp)
+        ln_Rfix = np.log(self.Rfix)
         for i in range(zvec.size):
-            s, xi_2halo = self._pk_to_sigma(Rp,k,pk[i])
-            self.Sigma[i] = s
+            if xi_sub is not None:
+                xi_2halo = ct.xi.xi_2halo(self.bias, np.ascontiguousarray(xi_sub[i], dtype=float))
+            else:
+                xi_2halo = self._pk_to_xi(k, pk[i])
             self._xi_rfix[i] = xi_2halo
-            self.Xi[i] = np.interp(np.log(Rp), np.log(self.Rfix), xi_2halo)
+            self.Xi[i] = np.interp(ln_Rp, ln_Rfix, xi_2halo)
+
+        if self.dsigma_method == 'direct':
+            r_ext = self._make_r_ext(Rp)
+            sigma_ext = np.empty((zvec.size, r_ext.size), dtype=float)
+            for i in range(zvec.size):
+                sigma_ext[i] = ct.deltasigma.Sigma_at_R(
+                    r_ext, self.Rfix, self._xi_rfix[i], self.Md, self.cd, self.omega_m
+                )
+            self._r_ext = r_ext
+            self._sigma_ext = sigma_ext
+            ln_r_ext = np.log(r_ext)
+            if np.all(np.isfinite(sigma_ext)):
+                self.Sigma = np.ascontiguousarray(
+                    CubicSpline(ln_r_ext, sigma_ext, axis=1)(ln_Rp), dtype=float
+                )
+            else:
+                for i in range(zvec.size):
+                    if np.all(np.isfinite(sigma_ext[i])):
+                        self.Sigma[i] = CubicSpline(ln_r_ext, sigma_ext[i])(ln_Rp)
+                    else:
+                        self.Sigma[i] = np.interp(ln_Rp, ln_r_ext, sigma_ext[i])
+        else:
+            self._r_ext = None
+            self._sigma_ext = None
+            for i in range(zvec.size):
+                self.Sigma[i] = ct.deltasigma.Sigma_at_R(
+                    Rp, self.Rfix, self._xi_rfix[i], self.Md, self.cd, self.omega_m
+                )
         return
 
-    def pk_to_dsigma(self,Rp,k,pk,zvec=None):
+    def pk_to_dsigma(self, Rp, k, pk, zvec=None, r_xi=None, xi_mm=None):
         self.R = Rp
         if zvec is None:
             zvec = np.atleast_1d(0.0)
 
         # check if Sigma is computed
-        if not hasattr(self,'Sigma') or self.Sigma is None:
-            self.pk_to_sigma(Rp,k,pk,zvec)
+        if not hasattr(self, 'Sigma') or self.Sigma is None:
+            self.pk_to_sigma(Rp, k, pk, zvec, r_xi=r_xi, xi_mm=xi_mm)
 
         # convert to delta sigma
-        self.dSigma = np.zeros((self.zvec.size,Rp.size))
+        self.dSigma = np.zeros((self.zvec.size, Rp.size))
 
         if self.dsigma_method == 'direct':
-            r_ext = np.logspace(-3., np.log10(Rp.max()), 256)
-            for i in range(self.zvec.size):
-                sigma_ext = ct.deltasigma.Sigma_at_R(
-                    r_ext, self.Rfix, self._xi_rfix[i], self.Md, self.cd, self.omega_m)
-                self.dSigma[i] = self._dsigma_direct(r_ext, sigma_ext, Rp)
+            has_cached_ext = (
+                self._sigma_ext is not None
+                and self._r_ext is not None
+                and self._sigma_ext.shape[0] == self.zvec.size
+                and self._r_ext[0] <= float(np.min(Rp)) * (1.0 + 1e-12)
+                and self._r_ext[-1] >= float(np.max(Rp)) * (1.0 - 1e-12)
+            )
+            if has_cached_ext:
+                for i in range(self.zvec.size):
+                    self.dSigma[i] = self._dsigma_direct(self._r_ext, self._sigma_ext[i], Rp)
+            else:
+                r_ext = self._make_r_ext(Rp)
+                for i in range(self.zvec.size):
+                    sigma_ext = ct.deltasigma.Sigma_at_R(
+                        r_ext, self.Rfix, self._xi_rfix[i], self.Md, self.cd, self.omega_m)
+                    self.dSigma[i] = self._dsigma_direct(r_ext, sigma_ext, Rp)
         else:
             # 'sandwich': add an analytic NFW so cluster_toolkit's interior
             # extrapolation in DeltaSigma_at_R is NFW-dominated (hence valid),

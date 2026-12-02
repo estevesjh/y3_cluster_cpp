@@ -39,6 +39,16 @@ def _to_log_space(d: np.ndarray, ic: np.ndarray) -> np.ndarray:
     return ic * np.outer(d, d)
 
 
+def _get_float_array(options, name: str, default=None) -> np.ndarray:
+    """Read a space-separated or CosmoSIS double_1d ini option as a 1-D float array."""
+    if not options.has_value(option_section, name):
+        return np.asarray(default, dtype=float)
+    raw = options[option_section, name]
+    if isinstance(raw, str):
+        return np.array([float(x) for x in raw.split()], dtype=float)
+    return np.atleast_1d(np.asarray(raw, dtype=float)).ravel()
+
+
 def setup(options):
     fname = options[option_section, "filename"]
     vec = np.load(fname, allow_pickle=False)
@@ -99,12 +109,10 @@ def setup(options):
     # across all z and lambda bins). Default F: no change to existing runs.
     config["apply_photoz_delta"] = bool(options.get_bool(
         option_section, "apply_photoz_delta", default=False))
-    pz_mean = np.array([float(x) for x in options.get_string(
-        option_section, "photoz_delta_mean",
-        default="0.009 0.002 0.004").split()], dtype=float)
-    pz_sigma = np.array([float(x) for x in options.get_string(
-        option_section, "photoz_delta_sigma",
-        default="0.021 0.020 0.022").split()], dtype=float)
+    pz_mean = _get_float_array(options, "photoz_delta_mean",
+                               default=[0.009, 0.002, 0.004])
+    pz_sigma = _get_float_array(options, "photoz_delta_sigma",
+                                default=[0.021, 0.020, 0.022])
     n_zbins = _NC_N_BINS // 4
     if pz_mean.size != n_zbins or pz_sigma.size != n_zbins:
         raise ValueError(
@@ -142,10 +150,10 @@ def setup(options):
                                            default=0.0))
     shear_r_max = float(options.get_double(option_section, "shear_r_max",
                                            default=np.inf))
-    r_grid = np.array([float(x) for x in options.get_string(
-        option_section, "shear_r_perp",
-        default="0.20000 0.28599 0.40896 0.58480 0.83625 "
-                "1.19581 1.70998 2.44521 3.49658 5.00000").split()])
+    r_grid = _get_float_array(
+        options, "shear_r_perp",
+        default=[0.20000, 0.28599, 0.40896, 0.58480, 0.83625,
+                 1.19581, 1.70998, 2.44521, 3.49658, 5.00000])
     keep_r = (r_grid >= shear_r_min) & (r_grid <= shear_r_max)
 
     # Optional data-radius mode (data file key "shear_R_data", shape (12, n_d) in cMpc/h):
@@ -196,12 +204,10 @@ def setup(options):
                 f"{r_grid.size}-point r_perp grid, got {config['shear_n_r']}")
         om_fid = float(options.get_double(
             option_section, "cosmo_rescale_om_fid", default=0.30))
-        zl_rescale = np.array([float(x) for x in options.get_string(
-            option_section, "cosmo_rescale_z",
-            default="0.275 0.425 0.575").split()], dtype=float)
+        zl_rescale = _get_float_array(
+            options, "cosmo_rescale_z", default=[0.275, 0.425, 0.575])
         if options.has_value(option_section, "cosmo_rescale_zsrc"):
-            zs_rescale = np.array([float(x) for x in options.get_string(
-                option_section, "cosmo_rescale_zsrc").split()], dtype=float)
+            zs_rescale = _get_float_array(options, "cosmo_rescale_zsrc")
         elif "z_src_eff" in vec.files:
             zs_rescale = np.asarray(vec["z_src_eff"], dtype=float).ravel()
         else:
@@ -248,13 +254,9 @@ def setup(options):
     # Bins are z-major: index = z*4 + lambda; shear index = bin*shear_n_r+r.
     z_power = float(options.get_double(option_section, "shear_1pz_power",
                                       default=0.0))
-    try:
-        zreps_str = options.get_string(option_section, "shear_zbin_reps",
-                                       default="0.275 0.435 0.575")
-    except Exception:
-        zreps_str = "0.275 0.435 0.575"
     if z_power != 0.0:
-        zreps = np.array([float(x) for x in zreps_str.split()])
+        zreps = _get_float_array(options, "shear_zbin_reps",
+                                 default=[0.275, 0.435, 0.575])
         if zreps.size != _NC_N_BINS // 4:
             raise ValueError("likelihood_cp: shear_zbin_reps needs "
                              f"{_NC_N_BINS // 4} redshifts, got {zreps.size}")

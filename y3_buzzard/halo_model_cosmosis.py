@@ -316,14 +316,30 @@ def execute(block, config):
     nu = bM.nu_at_M(M)
     Bias = np.array([bM.bias_at_nu(nu/dazi) for dazi in daz])
 
-    # xi_NL(r, z) pre-tabulated on a fixed log-r grid for the C++
-    # b_sel_marg / sigma_prj integrands. Evaluated per z slice; kept
-    # outside the `compute_lensing` branch because the Costanzi-2026
-    # projection pipeline always needs it.
+    # xi_NL(r, z) pre-tabulated on a fixed 128-pt log-r grid for the C++
+    # b_sel_marg / sigma_prj integrands. When 2-halo lensing is enabled,
+    # evaluate xi_mm_at_r once per z on the sorted union with ct_2hTerm.Rfix
+    # (NSIZE=50) so both tables are bit-for-bit identical without a second
+    # per-z xi_mm_at_r pass inside second_halo_term.
     r_xi = np.logspace(-3.0, 3.0, 128)  # Mpc/h comoving
     xi_NL = np.zeros((z.size, r_xi.size))
-    for iz, zz in enumerate(z):
-        xi_NL[iz] = ct.xi.xi_mm_at_r(r_xi, k_nl, P_k_nl[iz])
+    if compute_lensing_2h or compute_max1h2h:
+        r_fix_2h = np.logspace(-3.0, 3.0, 50)
+        r_union, inv_idx = np.unique(
+            np.concatenate([r_xi, r_fix_2h]), return_inverse=True
+        )
+        idx_xi = inv_idx[:r_xi.size]
+        idx_rfix = inv_idx[r_xi.size:]
+        xi_rfix_2h = np.zeros((z.size, r_fix_2h.size))
+        for iz in range(z.size):
+            xi_u = ct.xi.xi_mm_at_r(r_union, k_nl, P_k_nl[iz])
+            xi_NL[iz] = xi_u[idx_xi]
+            xi_rfix_2h[iz] = xi_u[idx_rfix]
+    else:
+        r_fix_2h = None
+        xi_rfix_2h = None
+        for iz in range(z.size):
+            xi_NL[iz] = ct.xi.xi_mm_at_r(r_xi, k_nl, P_k_nl[iz])
 
     # ----- always-on datablock writes (consumed by bsel + red_shear_prj) -----
     block[section_name, "m_h"] = M
@@ -348,8 +364,8 @@ def execute(block, config):
     block[section_name, "rho_m_ref"] = (omega_m * RHOC_HUNITS
                                         * (1.0 + z_density) ** 3)
     rho_m_comoving = omega_m * RHOC_HUNITS
-    m3d_hh = ct_2hTerm.m3d_at_r(r_xi, xi_NL, rho_m=rho_m_comoving)
     int_r2_xi_nl = ct_2hTerm.m3d_at_r(r_xi, xi_NL, rho_m=1.0)
+    m3d_hh = rho_m_comoving * int_r2_xi_nl
     # 0/1 flag for the rigorous physical-density treatment (see setup);
     # every shear-profile consumer reads this SAME entry.
     block[section_name, "one_halo_physical_density"] = int(physical_density)
@@ -406,7 +422,7 @@ def execute(block, config):
         block[section_name, "concentration"] = lensModel.c
 
     if compute_lensing_2h or compute_max1h2h:
-        lensModel.second_halo_term(z, k_nl, P_k_nl)
+        lensModel.second_halo_term(z, k_nl, P_k_nl, r_xi=r_fix_2h, xi_mm=xi_rfix_2h)
         # Wp_hh (xi_2halo on the R_perp grid, despite the Wp name) and its
         # mislabeled "Rp" axis are no longer published: unsupported, and
         # their only reader was the broken legacy wp_cluster.cuh

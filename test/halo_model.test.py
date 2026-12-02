@@ -420,6 +420,140 @@ class TestSecondHaloTerm(unittest.TestCase):
             np.testing.assert_array_equal(before, p2h.Sigma)
 
 
+class TestSecondHaloTermDeduplication(unittest.TestCase):
+    """Regression tests for second_halo_term / ct_2hTerm loop deduplication."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.k_h = np.logspace(-4.0, 2.0, 500)
+        cls.z = np.array([0.0, 0.3, 0.6])
+        p0 = 2.0e4 * (cls.k_h / 0.05) ** (-1.0) / (1.0 + (cls.k_h / 0.1) ** 2)
+        cls.p_k = p0[None, :] * (1.0 + cls.z)[:, None] ** (-2.0)
+        cls.R = np.logspace(np.log10(0.1), np.log10(20.0), 40)
+
+    def test_second_halo_term_reuses_precomputed_xi(self):
+        from unittest import mock
+
+        r_fix50 = np.logspace(-3.0, 3.0, 50)
+        xi50 = np.array(
+            [ct.xi.xi_mm_at_r(r_fix50, self.k_h, self.p_k[i]) for i in range(self.z.size)]
+        )
+
+        lm_ref = hm.lensingModel(self.R, omega_m=0.3, odelta=200)
+        lm_ref.second_halo_term(self.z, self.k_h, self.p_k)
+
+        lm_exact = hm.lensingModel(self.R, omega_m=0.3, odelta=200)
+        with mock.patch.object(
+            ct.xi, "xi_mm_at_r", wraps=ct.xi.xi_mm_at_r
+        ) as spy_xi50:
+            lm_exact.second_halo_term(
+                self.z, self.k_h, self.p_k, r_xi=r_fix50, xi_mm=xi50
+            )
+            self.assertEqual(spy_xi50.call_count, 0)
+        for key in ("Sigma", "dSigma", "sigma_bar"):
+            np.testing.assert_allclose(
+                getattr(lm_exact, key)["2h"],
+                getattr(lm_ref, key)["2h"],
+                rtol=1e-12,
+                atol=1e-12,
+            )
+        np.testing.assert_allclose(lm_exact.Wp, lm_ref.Wp, rtol=1e-12, atol=1e-12)
+
+        r_xi148 = np.logspace(-3.0, 3.0, 148)
+        xi148 = np.array(
+            [ct.xi.xi_mm_at_r(r_xi148, self.k_h, self.p_k[i]) for i in range(self.z.size)]
+        )
+
+        lm_opt = hm.lensingModel(self.R, omega_m=0.3, odelta=200)
+        with mock.patch.object(
+            ct.xi, "xi_mm_at_r", wraps=ct.xi.xi_mm_at_r
+        ) as spy_xi:
+            lm_opt.second_halo_term(
+                self.z, self.k_h, self.p_k, r_xi=r_xi148, xi_mm=xi148
+            )
+            self.assertEqual(spy_xi.call_count, 0)
+
+        for key in ("Sigma", "dSigma", "sigma_bar"):
+            np.testing.assert_allclose(
+                getattr(lm_opt, key)["2h"],
+                getattr(lm_ref, key)["2h"],
+                rtol=1e-12,
+                atol=1e-12,
+            )
+        np.testing.assert_allclose(lm_opt.Wp, lm_ref.Wp, rtol=1e-12, atol=1e-12)
+
+        # Non-contiguous xi_mm slice must be copied to C-contiguous before
+        # cluster_toolkit consumes its raw pointer.
+        xi_nc = np.asfortranarray(xi148)
+        self.assertFalse(xi_nc.flags["C_CONTIGUOUS"])
+        lm_nc = hm.lensingModel(self.R, omega_m=0.3, odelta=200)
+        lm_nc.second_halo_term(
+            self.z, self.k_h, self.p_k, r_xi=r_xi148, xi_mm=xi_nc
+        )
+        np.testing.assert_allclose(
+            lm_nc.Sigma["2h"], lm_ref.Sigma["2h"], rtol=1e-12, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            lm_nc.dSigma["2h"], lm_ref.dSigma["2h"], rtol=1e-12, atol=1e-12
+        )
+
+        # General 128-pt r_xi CubicSpline resampling branch
+        r_xi128 = np.logspace(-3.0, 3.0, 128)
+        xi128 = np.array(
+            [ct.xi.xi_mm_at_r(r_xi128, self.k_h, self.p_k[i]) for i in range(self.z.size)]
+        )
+        lm_128 = hm.lensingModel(self.R, omega_m=0.3, odelta=200)
+        with mock.patch.object(
+            ct.xi, "xi_mm_at_r", wraps=ct.xi.xi_mm_at_r
+        ) as spy_xi128:
+            lm_128.second_halo_term(
+                self.z, self.k_h, self.p_k, r_xi=r_xi128, xi_mm=xi128
+            )
+            self.assertEqual(spy_xi128.call_count, 0)
+        self.assertTrue(np.all(np.isfinite(lm_128.Sigma["2h"])))
+        self.assertTrue(np.all(np.isfinite(lm_128.dSigma["2h"])))
+        np.testing.assert_allclose(
+            lm_128.Sigma["2h"], lm_ref.Sigma["2h"], rtol=5e-3, atol=5e-3
+        )
+        np.testing.assert_allclose(
+            lm_128.dSigma["2h"], lm_ref.dSigma["2h"], rtol=5e-3, atol=5e-3
+        )
+
+    def test_direct_pk_to_dsigma_single_sigma_at_r_pass(self):
+        from unittest import mock
+
+        p2h = hm.ct_2hTerm(0.3, Md=1e14, cd=5, bias=1.0, dsigma_method="direct")
+        with mock.patch.object(
+            ct.deltasigma, "Sigma_at_R", wraps=ct.deltasigma.Sigma_at_R
+        ) as spy_sig:
+            p2h.pk_to_dsigma(self.R, self.k_h, self.p_k, self.z)
+            self.assertEqual(spy_sig.call_count, self.z.size)
+
+        sig_direct = np.array(
+            [
+                ct.deltasigma.Sigma_at_R(
+                    self.R, p2h.Rfix, p2h._xi_rfix[i], 1e14, 5.0, 0.3
+                )
+                for i in range(self.z.size)
+            ]
+        )
+        r_ext = p2h._make_r_ext(self.R)
+        dsig_ref = np.array(
+            [
+                hm.ct_2hTerm._dsigma_direct(
+                    r_ext,
+                    ct.deltasigma.Sigma_at_R(
+                        r_ext, p2h.Rfix, p2h._xi_rfix[i], 1e14, 5.0, 0.3
+                    ),
+                    self.R,
+                )
+                for i in range(self.z.size)
+            ]
+        )
+        np.testing.assert_allclose(p2h.Sigma, sig_direct, rtol=1e-5, atol=1e-12)
+        np.testing.assert_allclose(p2h.dSigma, dsig_ref, rtol=1e-12, atol=1e-12)
+
+
 @unittest.skipUnless(HAS_DUMP, _SKIP_MSG)
 class TestSecondHaloTermVsClenspy(unittest.TestCase):
     """Independent cross-check of the two-halo term against hard-coded

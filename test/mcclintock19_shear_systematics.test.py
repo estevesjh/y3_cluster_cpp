@@ -194,6 +194,27 @@ class TestPhotozAndAmSystematics(unittest.TestCase):
                 self.assertAlmostEqual(
                     b_no_m["likelihoods", "likelihoods_like"], 0.0, places=10)
 
+    def test_cosmosis_float_array_options_accepted(self):
+        # CosmoSIS Inifile converts multi-float ini values into double_1d arrays.
+        dv = self._make_dv("float1d_opts", self.base_shear)
+        r_grid = np.array([0.20000, 0.28599, 0.40896, 0.58480, 0.83625,
+                           1.19581, 1.70998, 2.44521, 3.49658, 5.00000])
+        for mod in (self.lk, self.lk_sc):
+            opts = self._options(
+                dv,
+                apply_shear_m=True,
+                apply_photoz_delta=True,
+                apply_cosmo_rescale=True,
+                photoz_delta_mean=np.array([0.009, 0.002, 0.004]),
+                photoz_delta_sigma=np.array([0.021, 0.020, 0.022]),
+                shear_r_perp=r_grid,
+                cosmo_rescale_z=np.array([0.275, 0.425, 0.575]),
+                cosmo_rescale_zsrc=np.array([0.5883, 0.7487, 0.8824]),
+            )
+            cfg = mod.setup(opts)
+            np.testing.assert_allclose(cfg["photoz_delta_mean"], [0.009, 0.002, 0.004])
+            np.testing.assert_allclose(cfg["cosmo_rescale"]["zs"], [0.5883, 0.7487, 0.8824])
+
 
 class TestBoostCovariancePropagation(unittest.TestCase):
     """Test propagate_boost_cov = T for 1D boost_err and 2D cov_boost."""
