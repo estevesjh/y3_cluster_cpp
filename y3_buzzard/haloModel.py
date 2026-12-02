@@ -2,6 +2,8 @@ import numpy as np
 import cluster_toolkit as ct
 from nfwModel import sigmaNFW_Analytical, deltaSigmaNFW_Analytical
 
+CONC_MDEFS = ("200m", "200c")
+
 #############################################
 # Author: Johnny Esteves
 # Created: May 16, 2024
@@ -35,10 +37,16 @@ class lensingModel(object):
 
         twoPointCorrelationFunction = lensModel.Wp
     """
-    def __init__(self, R, omega_m=0.3, odelta=200, exclusion=True):
+    def __init__(self, R, omega_m=0.3, odelta=200, exclusion=True, conc_mdef="200m"):
         self.omega_m = omega_m
         self.odelta = odelta
         self.exclusion = exclusion
+        mdef = str(conc_mdef).strip().lower()
+        if mdef not in CONC_MDEFS:
+            raise ValueError(
+                f"lensingModel: conc_mdef must be one of {CONC_MDEFS}, got {conc_mdef!r}"
+            )
+        self.conc_mdef = mdef
         self.rhoc0 = 2.77533742639e+11  # Msun/Mpc^3/h^2 (critical density)
         self.rhom0 = self.omega_m * self.rhoc0
         self.R = R
@@ -48,9 +56,9 @@ class lensingModel(object):
         self.sigma_bar = {'1h':None, '2h':None}
         self.m3d = {'1h':None, '2h':None}
     
-    def first_halo_term(self, M, z=0.0, conc_model_name='Child18'):
+    def first_halo_term(self, M, z=0.0, conc_model_name='Child18', conc_mdef=None):
         if not hasattr(self,'c'):
-             self.concentration_at_M(M, z=z, model_name=conc_model_name)
+             self.concentration_at_M(M, z=z, model_name=conc_model_name, conc_mdef=conc_mdef)
         
         if isinstance(M, (int, float)):
             M = np.array([M])
@@ -78,11 +86,22 @@ class lensingModel(object):
         rho_m_h = self.omega_m * p2h.RHO_C
         self.m3d['2h'] = ct_2hTerm.m3d_at_r(self.R, self.Wp, rho_m=rho_m_h)
 
-    def concentration_at_M(self, M, z=0.0, model_name="Child18", **kwargs):
+    def concentration_at_M(self, M, z=0.0, model_name="Child18", conc_mdef=None,
+                           halo_sample="stacked_nfw", **kwargs):
         """ Set the mass-concentration model
         """     
+        mdef = self.conc_mdef if conc_mdef is None else str(conc_mdef).strip().lower()
+        if mdef not in CONC_MDEFS:
+            raise ValueError(
+                f"lensingModel: conc_mdef must be one of {CONC_MDEFS}, got {mdef!r}"
+            )
         if model_name=="Child18":
-            self.c = child18_mass_concentration(M, z, halo_sample = 'stacked_nfw')
+            if mdef == "200m":
+                self.c, self.M200c, self.c200c = child18_c200m(
+                    M, z, self.omega_m, halo_sample=halo_sample
+                )
+            else:
+                self.c = child18_mass_concentration(M, z, halo_sample=halo_sample)
         
         elif model_name=='Duffy08':
             self.c = duffy_concentration_relation(M, z_eff=z)
@@ -162,7 +181,8 @@ class max1h2hOperators(object):
         if conc is None:
             conc = getattr(self.lens_model, 'c', None)
             if conc is None:
-                conc = child18_mass_concentration(M_arr, 0.0, halo_sample='stacked_nfw')
+                conc = self.lens_model.concentration_at_M(
+                    M_arr, z=0.0, model_name='Child18')
         c_arr = np.asarray(conc, dtype=float)
         if c_arr.ndim == 0 or c_arr.size == 1:
             c_arr = np.full(M_arr.size, float(c_arr))
@@ -227,7 +247,8 @@ class max1h2hOperators(object):
         if conc is None:
             conc = getattr(self.lens_model, 'c', None)
             if conc is None:
-                conc = child18_mass_concentration(M_arr, 0.0, halo_sample='stacked_nfw')
+                conc = self.lens_model.concentration_at_M(
+                    M_arr, z=0.0, model_name='Child18')
         c_arr = np.asarray(conc, dtype=float)
         if c_arr.ndim == 0 or c_arr.size == 1:
             c_arr = np.full(M_arr.size, float(c_arr))
@@ -257,7 +278,8 @@ class max1h2hOperators(object):
         if conc is None:
             conc = getattr(self.lens_model, 'c', None)
             if conc is None:
-                conc = child18_mass_concentration(M_arr, 0.0, halo_sample='stacked_nfw')
+                conc = self.lens_model.concentration_at_M(
+                    M_arr, z=0.0, model_name='Child18')
         c_arr = np.asarray(conc, dtype=float)
         if c_arr.ndim == 0 or c_arr.size == 1:
             c_arr = np.full(M_arr.size, float(c_arr))
@@ -282,7 +304,8 @@ class max1h2hOperators(object):
         if conc is None:
             conc = getattr(self.lens_model, 'c', None)
             if conc is None:
-                conc = child18_mass_concentration(M_arr, 0.0, halo_sample='stacked_nfw')
+                conc = self.lens_model.concentration_at_M(
+                    M_arr, z=0.0, model_name='Child18')
         c_arr = np.asarray(conc, dtype=float)
         if c_arr.ndim == 0 or c_arr.size == 1:
             c_arr = np.full(M_arr.size, float(c_arr))
@@ -613,6 +636,70 @@ def child18_mass_concentration(M200c, z, halo_sample = 'stacked_nfw'):
 	M_MT = M200c / (Mstar * b)	
 	c200c = c0 + A * (M_MT**m * (1.0 + M_MT)**-m - 1.0)
 	return c200c
+
+
+def _nfw_mu(x):
+    """NFW enclosed-mass shape, M(<r) proportional to mu(r/r_s)."""
+    return np.log1p(x) - x / (1.0 + x)
+
+
+def _nfw_radius_ratio(c, target, lo, hi, n_iter=60):
+    """Solve  mu(c x) / mu(c) / x^3 = target  for x (vectorised bisection).
+
+    x = r_new / r_old for an NFW halo of concentration c = r_old / r_s;
+    target = Delta_new / Delta_old (both in the same reference density).
+    The left-hand side decreases with x, so the root is unique in [lo, hi].
+    """
+    c = np.asarray(c, dtype=float)
+    lo = np.full_like(c, lo)
+    hi = np.full_like(c, hi)
+    mu_c = _nfw_mu(c)
+    for _ in range(n_iter):
+        mid = 0.5 * (lo + hi)
+        g = _nfw_mu(c * mid) / mu_c / mid**3 - target
+        lo = np.where(g > 0, mid, lo)
+        hi = np.where(g > 0, hi, mid)
+    return 0.5 * (lo + hi)
+
+
+def omega_m_at_z(omega_m, z):
+    """Flat-LCDM matter density parameter Omega_m(z)."""
+    a3 = (1.0 + z) ** 3
+    return omega_m * a3 / (omega_m * a3 + 1.0 - omega_m)
+
+
+def child18_c200m(M200m, z, omega_m, halo_sample='stacked_nfw',
+                  c_start=5.0, n_iter=30, tol=1e-6):
+    """Child+18 concentration converted to the 200m mass definition.
+
+    Iterates M200m --(NFW, c200m)--> M200c --(Child+18)--> c200c --(NFW)--> c200m
+    to a fixed point using Omega_m(z) at the relation redshift z.
+
+    Returns
+    -------
+    c200m, M200c, c200c : arrays with the shape of M200m
+    """
+    M200m_arr = np.asarray(M200m, dtype=float)
+    scalar_input = (M200m_arr.ndim == 0)
+    M200m_1d = np.atleast_1d(M200m_arr)
+    om_z = omega_m_at_z(omega_m, z)
+    c_m = np.full_like(M200m_1d, c_start, dtype=float)
+    M200c = M200m_1d
+    c_c = c_m
+    for _ in range(n_iter):
+        x = _nfw_radius_ratio(c_m, 1.0 / om_z, 0.05, 1.0)
+        c_c = c_m * x
+        M200c = M200m_1d * _nfw_mu(c_c) / _nfw_mu(c_m)
+        c_c = child18_mass_concentration(M200c, z, halo_sample=halo_sample)
+        y = _nfw_radius_ratio(c_c, om_z, 1.0, 20.0)
+        c_m_new = c_c * y
+        done = np.max(np.abs(c_m_new - c_m)) < tol
+        c_m = c_m_new
+        if done:
+            break
+    if scalar_input:
+        return c_m[0], M200c[0], c_c[0]
+    return c_m, M200c, c_c
 
 def peakHeight_nonLinearMass(z):
     """peakHeight_nonLinearMass 

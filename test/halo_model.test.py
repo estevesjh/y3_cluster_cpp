@@ -752,5 +752,166 @@ class TestConcentrationFixed(unittest.TestCase):
             _run_halo_model(concentration_fixed=0.0)
 
 
+class TestChild18MassDef(unittest.TestCase):
+    """Unit tests for the consolidated 200m / 200c Child+18 c(M) conversion."""
+
+    def test_fixed_point_nfw_consistency(self):
+        M200m = np.logspace(12.5, 15.5, 25)
+        for z in (0.0, 0.4, 0.7):
+            for om in (0.25, 0.30, 0.35):
+                c200m, M200c, c200c = hm.child18_c200m(M200m, z, om)
+                om_z = hm.omega_m_at_z(om, z)
+                # Mass conservation inside r200c: M200c / M200m == mu(c200c) / mu(c200m)
+                np.testing.assert_allclose(
+                    M200c / M200m, hm._nfw_mu(c200c) / hm._nfw_mu(c200m), rtol=1e-5
+                )
+                # Density contrast ratio: 200 rho_m / 200 rho_c == Omega_m(z)
+                rho_ratio = (
+                    hm._nfw_mu(c200m)
+                    / hm._nfw_mu(c200c)
+                    / (c200m / c200c) ** 3
+                )
+                np.testing.assert_allclose(rho_ratio, om_z, rtol=1e-5)
+                # Child+18 relation satisfied at M200c
+                c_ref = hm.child18_mass_concentration(
+                    M200c, z, halo_sample="stacked_nfw"
+                )
+                np.testing.assert_allclose(c200c, c_ref, rtol=1e-5)
+
+    def test_omega_m_unity_reduces_to_200c(self):
+        M = np.logspace(12.5, 15.5, 15)
+        c200m, M200c, c200c = hm.child18_c200m(M, z=0.4, omega_m=1.0)
+        np.testing.assert_allclose(M200c, M, rtol=1e-5)
+        np.testing.assert_allclose(c200m, c200c, rtol=1e-5)
+
+    def test_200m_exceeds_200c_and_is_monotone_decreasing(self):
+        M = np.logspace(12.5, 15.5, 20)
+        c200m, _, c200c = hm.child18_c200m(M, z=0.4, omega_m=0.3)
+        self.assertTrue(np.all(c200m > c200c))
+        self.assertTrue(np.all(np.diff(c200m) < 0.0))
+        cs_z = [hm.child18_c200m(1e14, z=z, omega_m=0.3)[0] for z in (0.0, 0.2, 0.4, 0.7)]
+        self.assertTrue(all(a > b for a, b in zip(cs_z, cs_z[1:])))
+
+    def test_lensing_model_defaults_to_200m_and_supports_200c(self):
+        R = np.logspace(-2, 1, 10)
+        M = np.logspace(13, 15, 8)
+        lm_default = hm.lensingModel(R, omega_m=0.3)
+        lm_200m = hm.lensingModel(R, omega_m=0.3, conc_mdef="200m")
+        lm_200c = hm.lensingModel(R, omega_m=0.3, conc_mdef="200c")
+        self.assertEqual(lm_default.conc_mdef, "200m")
+
+        c_def = lm_default.concentration_at_M(M, z=0.4)
+        c_200m = lm_200m.concentration_at_M(M, z=0.4)
+        c_200c = lm_200c.concentration_at_M(M, z=0.4)
+        np.testing.assert_array_equal(c_def, c_200m)
+        np.testing.assert_allclose(
+            c_200c, hm.child18_mass_concentration(M, 0.4), rtol=1e-14
+        )
+        self.assertTrue(np.all(c_200m > c_200c))
+
+        with self.assertRaises(ValueError):
+            hm.lensingModel(R, omega_m=0.3, conc_mdef="500c")
+
+
+@unittest.skipUnless(_HAS_PIPELINE_ENV, "requires the cosmosis env (cosmosis_init_macos.sh)")
+class TestConcentrationMassDef(unittest.TestCase):
+    """halo_model `conc_mdef`: default 200m vs 200c, and end-to-end DeltaSigma propagation."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.default = _run_halo_model(z_halo=0.4)
+        cls.m200m = _run_halo_model(z_halo=0.4, conc_mdef="200m")
+        cls.m200c = _run_halo_model(z_halo=0.4, conc_mdef="200c")
+
+    def test_default_is_200m(self):
+        for key in ("concentration", "dSigma_nfw", "Sigma_nfw", "r_trans", "m2d_core"):
+            np.testing.assert_array_equal(
+                np.asarray(self.default["haloModel", key]),
+                np.asarray(self.m200m["haloModel", key]),
+            )
+
+    def test_200m_vs_200c_tables_differ_as_expected(self):
+        c_m = np.asarray(self.m200m["haloModel", "concentration"])
+        c_c = np.asarray(self.m200c["haloModel", "concentration"])
+        self.assertTrue(np.all(c_m > c_c))
+        d_m = np.asarray(self.m200m["haloModel", "dSigma_nfw"])
+        d_c = np.asarray(self.m200c["haloModel", "dSigma_nfw"])
+        # Higher concentration raises the inner 1-halo DeltaSigma.
+        self.assertTrue(np.all(d_m[:, 0] > d_c[:, 0]))
+
+    def test_invalid_conc_mdef_is_rejected(self):
+        with self.assertRaises(ValueError):
+            _run_halo_model(conc_mdef="500c")
+
+    def test_cm_relation_propagates_to_final_delta_sigma(self):
+        import tempfile
+        from cosmosis.runtime.config import Inifile
+        from cosmosis.runtime.pipeline import LikelihoodPipeline
+
+        cpp_so = (
+            REPO
+            / "release-build"
+            / "src"
+            / "modules"
+            / "des_y3_shear1h_0d_cpp"
+            / "Shear1h2hMax.so"
+        )
+        if not cpp_so.is_file():
+            self.skipTest(f"requires built {cpp_so}")
+
+        def _run_full(conc_mdef):
+            with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as tf:
+                val_path = Path(tf.name)
+                tf.write(
+                    f"%include {REPO / 'cosmosis-models' / 'mock_mcmc_widePlanck_values_mis.ini'}\n"
+                    "[boost_selection_costanzi26]\n"
+                    "A = 0.1\n"
+                    "alpha = 0.92\n"
+                    "beta = -0.53\n"
+                    "gamma = 4.1\n"
+                )
+            cwd = os.getcwd()
+            os.chdir(REPO)
+            try:
+                ini = Inifile(str(REPO / "cosmosis-models" / "des_y3_cpp0d_fast_apriori.ini"))
+                ini.set(
+                    "pipeline",
+                    "modules",
+                    "consistency GrowthFactor cp_camb MfTinker halo_model "
+                    "prj_params average_sigma_crit_inv sel_function "
+                    "NumCountsSel Shear1h2hMax",
+                )
+                ini.set("pipeline", "values", str(val_path))
+                ini.set("pipeline", "quiet", "T")
+                ini.set("halo_model", "z_halo", "0.4")
+                ini.set("halo_model", "conc_mdef", conc_mdef)
+                if not ini.has_section("prj_params"):
+                    ini.add_section("prj_params")
+                ini.set("prj_params", "file", str(REPO / "src" / "pipelines" / "systematics" / "selection_function" / "prj_params.py"))
+                ini.set("prj_params", "table", "hod")
+                ini.set("Shear1h2hMax", "miscentering", "T")
+                ini.set("Shear1h2hMax", "bsel", "T")
+                ini.set("Shear1h2hMax", "bsel_model", "Costanzi26")
+                pipe = LikelihoodPipeline(ini)
+                blk = pipe.run_parameters(pipe.start_vector())
+                nc = np.asarray(blk["numcountssel", "vals"], dtype=float)
+                num = np.asarray(blk["shear1h2h_max", "vals"], dtype=float).reshape(12, 10)
+                return num / nc[:, None]
+            finally:
+                os.chdir(cwd)
+                val_path.unlink(missing_ok=True)
+
+        ds_200m = _run_full("200m")
+        ds_200c = _run_full("200c")
+        self.assertTrue(np.all(np.isfinite(ds_200m)) and np.all(ds_200m > 0.0))
+        self.assertTrue(np.all(np.isfinite(ds_200c)) and np.all(ds_200c > 0.0))
+        # 200m has higher concentration than 200c: more mass is concentrated inside
+        # small radii, raising inner DeltaSigma while lowering outer DeltaSigma
+        # around and beyond r_200m.
+        self.assertTrue(np.all(ds_200m[:, 0] > ds_200c[:, 0] * 1.05))
+        self.assertTrue(np.all(ds_200m[:, -1] < ds_200c[:, -1]))
+        np.testing.assert_allclose(ds_200m[:, -1], ds_200c[:, -1], rtol=0.10)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

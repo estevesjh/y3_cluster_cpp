@@ -39,7 +39,9 @@ if _PIPELINES_DIR not in sys.path:
     sys.path.insert(0, _PIPELINES_DIR)
 
 from cosmology.nfw_model import sigmaNFW_Analytical, deltaSigmaNFW_Analytical
-from cosmology.concentration import child18_mass_concentration, duffy_concentration_relation
+from cosmology.concentration import (CONC_MDEFS, child18_c200m,
+                                     child18_mass_concentration,
+                                     duffy_concentration_relation)
 
 
 class lensingModel(object):
@@ -70,10 +72,16 @@ class lensingModel(object):
 
         twoPointCorrelationFunction = lensModel.Wp
     """
-    def __init__(self, R, omega_m=0.3, odelta=200, exclusion=True):
+    def __init__(self, R, omega_m=0.3, odelta=200, exclusion=True, conc_mdef="200m"):
         self.omega_m = omega_m
         self.odelta = odelta
         self.exclusion = exclusion
+        mdef = str(conc_mdef).strip().lower()
+        if mdef not in CONC_MDEFS:
+            raise ValueError(
+                f"lensingModel: conc_mdef must be one of {CONC_MDEFS}, got {conc_mdef!r}"
+            )
+        self.conc_mdef = mdef
         self.rhoc0 = 2.77533742639e+11  # Msun/Mpc^3/h^2 (critical density)
         self.rhom0 = self.omega_m * self.rhoc0
         self.R = R
@@ -83,9 +91,9 @@ class lensingModel(object):
         self.sigma_bar = {'1h':None, '2h':None}
         self.m3d = {'1h':None, '2h':None}
 
-    def first_halo_term(self, M, z=0.0, conc_model_name='Child18'):
+    def first_halo_term(self, M, z=0.0, conc_model_name='Child18', conc_mdef=None):
         if not hasattr(self,'c'):
-             self.concentration_at_M(M, z=z, model_name=conc_model_name)
+             self.concentration_at_M(M, z=z, model_name=conc_model_name, conc_mdef=conc_mdef)
 
         if isinstance(M, (int, float)):
             M = np.array([M])
@@ -113,11 +121,22 @@ class lensingModel(object):
         rho_m_h = self.omega_m * p2h.RHO_C
         self.m3d['2h'] = ct_2hTerm.m3d_at_r(self.R, self.Wp, rho_m=rho_m_h)
 
-    def concentration_at_M(self, M, z=0.0, model_name="Child18", **kwargs):
+    def concentration_at_M(self, M, z=0.0, model_name="Child18", conc_mdef=None,
+                           halo_sample="stacked_nfw", **kwargs):
         """ Set the mass-concentration model
         """
+        mdef = self.conc_mdef if conc_mdef is None else str(conc_mdef).strip().lower()
+        if mdef not in CONC_MDEFS:
+            raise ValueError(
+                f"lensingModel: conc_mdef must be one of {CONC_MDEFS}, got {mdef!r}"
+            )
         if model_name=="Child18":
-            self.c = child18_mass_concentration(M, z, halo_sample = 'stacked_nfw')
+            if mdef == "200m":
+                self.c, self.M200c, self.c200c = child18_c200m(
+                    M, z, self.omega_m, halo_sample=halo_sample
+                )
+            else:
+                self.c = child18_mass_concentration(M, z, halo_sample=halo_sample)
 
         elif model_name=='Duffy08':
             self.c = duffy_concentration_relation(M, z_eff=z)
@@ -197,7 +216,8 @@ class max1h2hOperators(object):
         if conc is None:
             conc = getattr(self.lens_model, 'c', None)
             if conc is None:
-                conc = child18_mass_concentration(M_arr, 0.0, halo_sample='stacked_nfw')
+                conc = self.lens_model.concentration_at_M(
+                    M_arr, z=0.0, model_name='Child18')
         c_arr = np.asarray(conc, dtype=float)
         if c_arr.ndim == 0 or c_arr.size == 1:
             c_arr = np.full(M_arr.size, float(c_arr))
@@ -262,7 +282,8 @@ class max1h2hOperators(object):
         if conc is None:
             conc = getattr(self.lens_model, 'c', None)
             if conc is None:
-                conc = child18_mass_concentration(M_arr, 0.0, halo_sample='stacked_nfw')
+                conc = self.lens_model.concentration_at_M(
+                    M_arr, z=0.0, model_name='Child18')
         c_arr = np.asarray(conc, dtype=float)
         if c_arr.ndim == 0 or c_arr.size == 1:
             c_arr = np.full(M_arr.size, float(c_arr))
@@ -292,7 +313,8 @@ class max1h2hOperators(object):
         if conc is None:
             conc = getattr(self.lens_model, 'c', None)
             if conc is None:
-                conc = child18_mass_concentration(M_arr, 0.0, halo_sample='stacked_nfw')
+                conc = self.lens_model.concentration_at_M(
+                    M_arr, z=0.0, model_name='Child18')
         c_arr = np.asarray(conc, dtype=float)
         if c_arr.ndim == 0 or c_arr.size == 1:
             c_arr = np.full(M_arr.size, float(c_arr))
@@ -317,7 +339,8 @@ class max1h2hOperators(object):
         if conc is None:
             conc = getattr(self.lens_model, 'c', None)
             if conc is None:
-                conc = child18_mass_concentration(M_arr, 0.0, halo_sample='stacked_nfw')
+                conc = self.lens_model.concentration_at_M(
+                    M_arr, z=0.0, model_name='Child18')
         c_arr = np.asarray(conc, dtype=float)
         if c_arr.ndim == 0 or c_arr.size == 1:
             c_arr = np.full(M_arr.size, float(c_arr))
@@ -773,11 +796,23 @@ def setup(options):
             "one_halo_z_density = 0 (comoving tables); combining both "
             "double-counts the (1+z)^3 density evolution")
 
+    # conc_mdef: mass definition for the Child18 c(M) relation ("200m" default,
+    # or "200c" legacy behaviour).
+    try:
+        conc_mdef = options.get_string(section, "conc_mdef",
+                                       default="200m").strip().lower()
+    except Exception:
+        conc_mdef = "200m"
+    if conc_mdef not in CONC_MDEFS:
+        raise ValueError(
+            f"halo_model: conc_mdef must be one of {CONC_MDEFS}, got {conc_mdef!r}"
+        )
+
     return (R_perp_min, R_perp_max, R_perp_bins,
             Radii_min, Radii_max, Radii_bins,
             M_min, M_max, M_bins,
             compute_lensing_1h, compute_lensing_2h, one_halo_z, c_amp,
-            z_density, physical_density)
+            z_density, physical_density, conc_mdef)
 
 
 def execute(block, config):
@@ -791,7 +826,7 @@ def execute(block, config):
      Radii_min, Radii_max, Radii_bins,
      M_min, M_max, M_bins,
      compute_lensing_1h, compute_lensing_2h, one_halo_z, c_amp,
-     z_density, physical_density) = config
+     z_density, physical_density, conc_mdef) = config
 
     # cosmo parameters
     omega_m = block[cosmo_names, "omega_m"]
@@ -884,7 +919,7 @@ def execute(block, config):
 
     # ----- lensing section: optional -------------------------------------
     if compute_lensing_1h or compute_lensing_2h:
-        lensModel = lensingModel(R_perp, omega_m, 200)
+        lensModel = lensingModel(R_perp, omega_m, 200, conc_mdef=conc_mdef)
         scaleShift, hubbleShift = scaleShiftCosmo(z, cosmology)
         block[section_name, "r_sigma"] = R_perp
         block[section_name, "scale_shift"] = scaleShift
@@ -897,7 +932,8 @@ def execute(block, config):
         # setting self.c first makes first_halo_term skip its own z=0
         # recompute.
         lensModel.concentration_at_M(M, z=one_halo_z,
-                                     model_name="Child18")
+                                     model_name="Child18",
+                                     conc_mdef=conc_mdef)
         if c_amp != 1.0:
             lensModel.c = lensModel.c * c_amp
         lensModel.first_halo_term(M, z=z_density, conc_model_name="Child18")

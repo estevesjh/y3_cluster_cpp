@@ -19,6 +19,8 @@ from scipy.interpolate import interp1d
 
 from . import hydro_mc
 
+CONC_MDEFS = ("200m", "200c")
+
 
 def child18_mass_concentration(M200c, z, halo_sample='stacked_nfw'):
     """The concentration mass relation model of Child et al 2018.
@@ -68,6 +70,70 @@ def child18_mass_concentration(M200c, z, halo_sample='stacked_nfw'):
     M_MT = M200c / (Mstar * b)
     c200c = c0 + A * (M_MT**m * (1.0 + M_MT)**-m - 1.0)
     return c200c
+
+
+def _nfw_mu(x):
+    """NFW enclosed-mass shape, M(<r) proportional to mu(r/r_s)."""
+    return np.log1p(x) - x / (1.0 + x)
+
+
+def _nfw_radius_ratio(c, target, lo, hi, n_iter=60):
+    """Solve  mu(c x) / mu(c) / x^3 = target  for x (vectorised bisection).
+
+    x = r_new / r_old for an NFW halo of concentration c = r_old / r_s;
+    target = Delta_new / Delta_old (both in the same reference density).
+    The left-hand side decreases with x, so the root is unique in [lo, hi].
+    """
+    c = np.asarray(c, dtype=float)
+    lo = np.full_like(c, lo)
+    hi = np.full_like(c, hi)
+    mu_c = _nfw_mu(c)
+    for _ in range(n_iter):
+        mid = 0.5 * (lo + hi)
+        g = _nfw_mu(c * mid) / mu_c / mid**3 - target
+        lo = np.where(g > 0, mid, lo)
+        hi = np.where(g > 0, hi, mid)
+    return 0.5 * (lo + hi)
+
+
+def omega_m_at_z(omega_m, z):
+    """Flat-LCDM matter density parameter Omega_m(z)."""
+    a3 = (1.0 + z) ** 3
+    return omega_m * a3 / (omega_m * a3 + 1.0 - omega_m)
+
+
+def child18_c200m(M200m, z, omega_m, halo_sample='stacked_nfw',
+                  c_start=5.0, n_iter=30, tol=1e-6):
+    """Child+18 concentration converted to the 200m mass definition.
+
+    Iterates M200m --(NFW, c200m)--> M200c --(Child+18)--> c200c --(NFW)--> c200m
+    to a fixed point using Omega_m(z) at the relation redshift z.
+
+    Returns
+    -------
+    c200m, M200c, c200c : arrays with the shape of M200m
+    """
+    M200m_arr = np.asarray(M200m, dtype=float)
+    scalar_input = (M200m_arr.ndim == 0)
+    M200m_1d = np.atleast_1d(M200m_arr)
+    om_z = omega_m_at_z(omega_m, z)
+    c_m = np.full_like(M200m_1d, c_start, dtype=float)
+    M200c = M200m_1d
+    c_c = c_m
+    for _ in range(n_iter):
+        x = _nfw_radius_ratio(c_m, 1.0 / om_z, 0.05, 1.0)
+        c_c = c_m * x
+        M200c = M200m_1d * _nfw_mu(c_c) / _nfw_mu(c_m)
+        c_c = child18_mass_concentration(M200c, z, halo_sample=halo_sample)
+        y = _nfw_radius_ratio(c_c, om_z, 1.0, 20.0)
+        c_m_new = c_c * y
+        done = np.max(np.abs(c_m_new - c_m)) < tol
+        c_m = c_m_new
+        if done:
+            break
+    if scalar_input:
+        return c_m[0], M200c[0], c_c[0]
+    return c_m, M200c, c_c
 
 
 def peakHeight_nonLinearMass(z):

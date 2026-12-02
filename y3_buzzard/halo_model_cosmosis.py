@@ -39,7 +39,8 @@ _disable_gsl_abort_handler()
 
 from astropy.constants import G
 
-from haloModel import biasModel, lensingModel, scaleShiftCosmo, max1h2hOperators, ct_2hTerm
+from haloModel import (CONC_MDEFS, biasModel, lensingModel, scaleShiftCosmo,
+                       max1h2hOperators, ct_2hTerm)
 
 ##################################################################
 ############# Build Wp(R,z) and Gammat(R,z) ############
@@ -182,6 +183,22 @@ def setup(options):
     except Exception:
         conc_model = "Child18"
 
+    # conc_mdef: mass definition for the Child18 c(M) relation.
+    #   "200m" (default): convert M200m -> M200c -> c200c -> c200m via NFW
+    #                     fixed-point iteration (child18_c200m), matching the
+    #                     200m NFW tables used by first_halo_term and miscentering.
+    #   "200c":           evaluate Child+18 directly at M without conversion
+    #                     (legacy behaviour).
+    try:
+        conc_mdef = options.get_string(section, "conc_mdef",
+                                       default="200m").strip().lower()
+    except Exception:
+        conc_mdef = "200m"
+    if conc_mdef not in CONC_MDEFS:
+        raise ValueError(
+            f"halo_model: conc_mdef must be one of {CONC_MDEFS}, got {conc_mdef!r}"
+        )
+
     # one_halo_z_density: redshift at which the 1-halo DENSITY normalisation is
     # evaluated. Default 0.0 = the frozen COMOVING rho_m0 (the pipeline default;
     # first_halo_term(z=0)). Set >0 to use the PHYSICAL mean density
@@ -227,7 +244,7 @@ def setup(options):
                   M_min, M_max, M_bins,
                   compute_lensing_1h, compute_lensing_2h, one_halo_z, c_amp,
                   z_density, physical_density, conc_model, compute_max1h2h,
-                  c_fixed)
+                  c_fixed, conc_mdef)
     return params_out
 
 
@@ -239,7 +256,7 @@ def execute(block, config):
      M_min, M_max, M_bins,
      compute_lensing_1h, compute_lensing_2h, one_halo_z, c_amp,
      z_density, physical_density, conc_model, compute_max1h2h,
-     c_fixed) = config
+     c_fixed, conc_mdef) = config
 
     # cosmo parameters
     omega_m = block[cosmo_names, "omega_m"]
@@ -352,7 +369,7 @@ def execute(block, config):
     # ReducedShear1hSel needs the 1h half; ReducedShearTotSel needs
     # both.  Skipping the 2h alone saves ~200-300 ms/sample.
     if compute_lensing_1h or compute_lensing_2h or compute_max1h2h:
-        lensModel = lensingModel(R_perp, omega_m, 200)
+        lensModel = lensingModel(R_perp, omega_m, 200, conc_mdef=conc_mdef)
         scaleShift, hubbleShift = scaleShiftCosmo(z, cosmology)
         block[section_name, "r_sigma"] = R_perp
         block[section_name, "scale_shift"] = scaleShift
@@ -372,7 +389,8 @@ def execute(block, config):
             lensModel.c = np.full(np.shape(M), c_fixed)
         else:
             lensModel.concentration_at_M(M, z=one_halo_z,
-                                         model_name=conc_model)
+                                         model_name=conc_model,
+                                         conc_mdef=conc_mdef)
             # Buzzard concentration boost: scale c BEFORE first_halo_term
             # (which reuses the pre-set lensModel.c) so the factor lands on
             # the 1-halo term and the published concentration alike.
