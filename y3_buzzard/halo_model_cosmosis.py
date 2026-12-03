@@ -407,12 +407,22 @@ def execute(block, config):
             lensModel.concentration_at_M(M, z=one_halo_z,
                                          model_name=conc_model,
                                          conc_mdef=conc_mdef)
-            # Buzzard concentration boost: scale c BEFORE first_halo_term
+            # Buzzard / sampled concentration boost: scale c BEFORE first_halo_term
             # (which reuses the pre-set lensModel.c) so the factor lands on
             # the 1-halo term and the published concentration alike.
-            # c_amp=1.0 => no boost.
-            if c_amp != 1.0:
-                lensModel.c = lensModel.c * c_amp
+            # Sampled DataBlock values override the static .ini c_amp.
+            if block.has_value("concentration", "c_amp"):
+                c_amp_eff = float(block["concentration", "c_amp"])
+            elif block.has_value("halo_model", "concentration_amplitude"):
+                c_amp_eff = float(block["halo_model", "concentration_amplitude"])
+            else:
+                c_amp_eff = c_amp
+            if not (np.isfinite(c_amp_eff) and c_amp_eff > 0.0):
+                raise ValueError(
+                    f"halo_model: c_amp must be finite and > 0, got {c_amp_eff}"
+                )
+            if c_amp_eff != 1.0:
+                lensModel.c = lensModel.c * c_amp_eff
         # z_density=0 -> comoving rho_m0 (default); z_density>0 -> physical
         # rho_m(z)=rho_m0(1+z)^3 (concentration stays fixed, pre-set above).
         lensModel.first_halo_term(M, z=z_density, conc_model_name=conc_model)

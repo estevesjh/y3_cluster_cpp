@@ -40,7 +40,8 @@ if _PIPELINES_DIR not in sys.path:
     sys.path.insert(0, _PIPELINES_DIR)
 
 from cosmology.nfw_model import sigmaNFW_Analytical, deltaSigmaNFW_Analytical
-from cosmology.concentration import (CONC_MDEFS, child18_c200m,
+from cosmology.concentration import (CONC_MDEFS, DUFFY08_TABLE1,
+                                     child18_c200m,
                                      child18_mass_concentration,
                                      duffy_concentration_relation)
 
@@ -139,8 +140,8 @@ class lensingModel(object):
             else:
                 self.c = child18_mass_concentration(M, z, halo_sample=halo_sample)
 
-        elif model_name=='Duffy08':
-            self.c = duffy_concentration_relation(M, z_eff=z)
+        elif model_name == 'Duffy08':
+            self.c = duffy_concentration_relation(M, z_eff=z, conc_mdef=mdef)
         else:
             raise Exception('Unknown mass-concentration model, %s.' % (model_name))
         return self.c
@@ -883,7 +884,14 @@ def setup(options):
             "one_halo_z_density = 0 (comoving tables); combining both "
             "double-counts the (1+z)^3 density evolution")
 
-    # conc_mdef: mass definition for the Child18 c(M) relation ("200m" default,
+    # conc_model: mass-concentration relation ("Child18" default, or "Duffy08").
+    try:
+        conc_model = options.get_string(section, "conc_model",
+                                        default="Child18")
+    except Exception:
+        conc_model = "Child18"
+
+    # conc_mdef: mass definition for the c(M) relation ("200m" default,
     # or "200c" legacy behaviour).
     try:
         conc_mdef = options.get_string(section, "conc_mdef",
@@ -899,7 +907,7 @@ def setup(options):
             Radii_min, Radii_max, Radii_bins,
             M_min, M_max, M_bins,
             compute_lensing_1h, compute_lensing_2h, one_halo_z, c_amp,
-            z_density, physical_density, conc_mdef)
+            z_density, physical_density, conc_mdef, conc_model)
 
 
 def execute(block, config):
@@ -913,7 +921,7 @@ def execute(block, config):
      Radii_min, Radii_max, Radii_bins,
      M_min, M_max, M_bins,
      compute_lensing_1h, compute_lensing_2h, one_halo_z, c_amp,
-     z_density, physical_density, conc_mdef) = config
+     z_density, physical_density, conc_mdef, conc_model) = config
 
     # cosmo parameters
     omega_m = block[cosmo_names, "omega_m"]
@@ -1036,11 +1044,21 @@ def execute(block, config):
         # setting self.c first makes first_halo_term skip its own z=0
         # recompute.
         lensModel.concentration_at_M(M, z=one_halo_z,
-                                     model_name="Child18",
+                                     model_name=conc_model,
                                      conc_mdef=conc_mdef)
-        if c_amp != 1.0:
-            lensModel.c = lensModel.c * c_amp
-        lensModel.first_halo_term(M, z=z_density, conc_model_name="Child18")
+        if block.has_value("concentration", "c_amp"):
+            c_amp_eff = float(block["concentration", "c_amp"])
+        elif block.has_value("halo_model", "concentration_amplitude"):
+            c_amp_eff = float(block["halo_model", "concentration_amplitude"])
+        else:
+            c_amp_eff = c_amp
+        if not (np.isfinite(c_amp_eff) and c_amp_eff > 0.0):
+            raise ValueError(
+                f"halo_model: c_amp must be finite and > 0, got {c_amp_eff}"
+            )
+        if c_amp_eff != 1.0:
+            lensModel.c = lensModel.c * c_amp_eff
+        lensModel.first_halo_term(M, z=z_density, conc_model_name=conc_model)
         block[section_name, "Sigma_nfw"]     = lensModel.Sigma['1h']
         block[section_name, "dSigma_nfw"]    = lensModel.dSigma['1h']
         block[section_name, "Sigma_bar_nfw"] = lensModel.sigma_bar['1h']

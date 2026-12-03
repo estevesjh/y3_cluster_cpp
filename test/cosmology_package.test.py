@@ -233,6 +233,34 @@ class TestConcentrationRelations(unittest.TestCase):
             conc.duffy_concentration_relation(M_GRID),
             conc.duffy_concentration_relation(M_GRID, 0.4)))
 
+    def test_duffy_mdef_200m_and_200c_match_table1_and_are_omega_m_independent(self):
+        import haloModel as buzzard
+        table1 = {
+            "200m": (10.14, -0.081, -1.01),
+            "200c": (5.71, -0.084, -0.47),
+            "vir":  (7.85, -0.081, -0.71),
+        }
+        for mdef, (amp, slope, z_exp) in table1.items():
+            for z in (0.0, 0.4, 0.8):
+                expected = amp * (M_GRID / 2.0e12) ** slope * (1.0 + z) ** z_exp
+                got = np.asarray(conc.duffy_concentration_relation(M_GRID, z, conc_mdef=mdef))
+                got_b = np.asarray(buzzard.duffy_concentration_relation(M_GRID, z, conc_mdef=mdef))
+                np.testing.assert_allclose(got, expected, rtol=1e-12)
+                np.testing.assert_allclose(got, got_b, rtol=1e-14)
+
+        R = np.logspace(-1, 1, 10)
+        for lm_cls in (hm.lensingModel, buzzard.lensingModel):
+            c_low = lm_cls(R, omega_m=0.18, conc_mdef="200m").concentration_at_M(
+                M_GRID, z=0.4, model_name="Duffy08"
+            )
+            c_hi = lm_cls(R, omega_m=0.35, conc_mdef="200m").concentration_at_M(
+                M_GRID, z=0.4, model_name="Duffy08"
+            )
+            np.testing.assert_array_equal(c_low, c_hi)
+
+        with self.assertRaises(ValueError):
+            conc.duffy_concentration_relation(M_GRID, 0.4, conc_mdef="500c")
+
     def test_nonlinear_mass_follows_child18_fit(self):
         # log10 M*(z) = 12.5 - 1.5 z (Child+18's own colossus/WMAP7 fit).
         for z in (0.0, 0.2, 0.5, 1.0):

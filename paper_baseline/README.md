@@ -1,6 +1,6 @@
 # `paper_baseline`: DES Y1 Real Baseline & Systematics Ablation Suite
 
-Portable CosmoSIS configuration suite for the DES Y1 `redMaPPer` real-data baseline (`Child18` $c(M)$ converted to $200\mathrm{m}$ via `conc_mdef = 200m`, `use_halo_model_conc = 1`) with the full McClintock et al. (2019, `2019MNRAS.482.1352M`) multiplicative shear and `xpipe` geometry systematics enabled.
+Portable CosmoSIS configuration suite for the DES Y1 `redMaPPer` real-data baseline using the cosmology-independent **Duffy et al. (2008) `200m`** concentration relation (`conc_model = Duffy08`, `conc_mdef = 200m`, `z_halo = 0.4`) with a flat sampled concentration amplitude `[concentration] c_amp ~ U[0.4, 1.4]` (propagated via `use_halo_model_conc = 1`), and the full McClintock et al. (2019, `2019MNRAS.482.1352M`) multiplicative shear and `xpipe` geometry systematics enabled.
 
 All emulator paths use `${CAMB_EMULATOR_DIR}`, and all repo paths use `${Y3_CLUSTER_CPP_DIR}`, so the same `.ini` files run on NERSC Perlmutter (`env_perlmutter.sh`) or locally.
 
@@ -8,16 +8,17 @@ All emulator paths use `${CAMB_EMULATOR_DIR}`, and all repo paths use `${Y3_CLUS
 
 ## 1. Configuration Matrix
 
-| Config | `reduced_shear` | `apply_photoz_delta` | `propagate_boost_cov` | `apply_cosmo_rescale` | Values / Priors (`u_pz`) | Output / Chain Dir |
+| Config | `reduced_shear` | `apply_photoz_delta` | `propagate_boost_cov` | `apply_cosmo_rescale` | Values / Priors | Output / Chain Dir |
 |---|---:|---:|---:|---:|---|---|
-| `paper_baseline.ini` | `T` | `T` | `T` | `T` | `values_paper_baseline.ini` / `priors_paper_baseline.ini` (`u_pz ~ N(0,1)`) | `chains/paper_baseline` |
+| `paper_baseline.ini` | `T` | `T` | `T` | `T` | `values_paper_baseline.ini` / `priors_paper_baseline.ini` (`c_amp`, `u_pz`) | `chains/paper_baseline` |
 | `ablations/paper_baseline_noRedShear.ini` | `F` | `T` | `T` | `T` | `values_paper_baseline.ini` / `priors_paper_baseline.ini` | `chains/paper_baseline_noRedShear` |
-| `ablations/paper_baseline_noPhotozDelta.ini` | `T` | `F` | `T` | `T` | `Y1_real_cM` values/priors (no `u_pz`) | `chains/paper_baseline_noPhotozDelta` |
+| `ablations/paper_baseline_noPhotozDelta.ini` | `T` | `F` | `T` | `T` | `ablations/values_noPhotozDelta.ini` / `ablations/priors_noPhotozDelta.ini` (`c_amp`, no `u_pz`) | `chains/paper_baseline_noPhotozDelta` |
 | `ablations/paper_baseline_noBoostCov.ini` | `T` | `T` | `F` | `T` | `values_paper_baseline.ini` / `priors_paper_baseline.ini` | `chains/paper_baseline_noBoostCov` |
 | `ablations/paper_baseline_noCosmoRescale.ini` | `T` | `T` | `T` | `F` | `values_paper_baseline.ini` / `priors_paper_baseline.ini` | `chains/paper_baseline_noCosmoRescale` |
-| `ablations/paper_baseline_legacyY1.ini` | `F` | `F` | `F` | `F` | `Y1_real_cM` values/priors (no `u_pz`) | `chains/paper_baseline_legacyY1` |
+| `ablations/paper_baseline_legacyY1.ini` | `F` | `F` | `F` | `F` | `Y1_real_cM` values/priors (`Child18`, fixed `c_amp = 1`, no `u_pz`) | `chains/paper_baseline_legacyY1` |
 
-Common settings across all 6 configs:
+Common settings:
+- Active 5 configs (`paper_baseline.ini` + 4 systematics ablations): `conc_model = Duffy08`, `conc_mdef = 200m`, `z_halo = 0.4`, `[concentration] c_amp ~ U[0.4, 1.4]`. Legacy Y1 pin preserves `conc_model = Child18` (`c_amp = 1`).
 - `apply_boost = T`, `apply_shear_m = T` ($m \sim \mathcal{N}(0.012, 0.013)$ for Y1), `bsel = T` (`Costanzi26`), `miscentering = T` ($f_{\mathrm{mis}} \sim \mathcal{N}(0.25, 0.08)$, $\tau_{\mathrm{mis}} \sim \mathcal{N}(0.17, 0.04)$).
 - `[Shear1h2hMax] scrit_inv_bins = 2.911e-4 3.741e-4 4.125e-4` ($[\mathrm{pc}^2/(h\,M_\odot)]$, comoving).
 - `[likelihoods] cosmo_rescale_z = 0.275 0.425 0.575`, `cosmo_rescale_zsrc = 0.5883 0.7487 0.8824`, `cosmo_rescale_om_fid = 0.30`.

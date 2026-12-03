@@ -1047,5 +1047,95 @@ class TestConcentrationMassDef(unittest.TestCase):
         np.testing.assert_allclose(ds_200m[:, -1], ds_200c[:, -1], rtol=0.10)
 
 
+class TestDuffyAndSampledCAmp(unittest.TestCase):
+    """Duffy08 (200m, cosmology-independent) and sampled DataBlock [concentration] c_amp."""
+
+    @staticmethod
+    def _make_block(omega_m=0.30, c_amp=None):
+        from cosmosis.datablock import DataBlock
+
+        blk = DataBlock()
+        blk["cosmological_parameters", "omega_m"] = float(omega_m)
+        blk["cosmological_parameters", "omega_b"] = 0.047
+        blk["cosmological_parameters", "H0"] = 0.70
+
+        k_h = np.logspace(-4.0, 2.0, 300)
+        z = np.array([0.0, 0.4, 0.8])
+        p0 = 2.0e4 * (k_h / 0.05) ** (-1.0) / (1.0 + (k_h / 0.1) ** 2)
+        p_k = p0[None, :] * (1.0 + z)[:, None] ** (-2.0)
+        blk["matter_power_lin", "k_h"] = k_h
+        blk["matter_power_lin", "z"] = z
+        blk["matter_power_lin", "p_k"] = p_k
+        blk["growth_parameters", "z"] = z
+        blk["growth_parameters", "d_z"] = 1.0 / (1.0 + z)
+        if c_amp is not None:
+            blk["concentration", "c_amp"] = float(c_amp)
+        return blk
+
+    @staticmethod
+    def _make_options(conc_model="Duffy08", conc_mdef="200m", z_halo=0.4, c_amp_ini=1.0):
+        from cosmosis.datablock import DataBlock, option_section
+
+        opts = DataBlock()
+        sec = option_section
+        opts[sec, "R_perp_min"] = 0.1
+        opts[sec, "R_perp_max"] = 20.0
+        opts[sec, "R_perp_bins"] = 16
+        opts[sec, "Radii_min"] = 1.0
+        opts[sec, "Radii_max"] = 35.0
+        opts[sec, "Radii_bins"] = 16
+        opts[sec, "M_min"] = 1.0e13
+        opts[sec, "M_max"] = 1.0e15
+        opts[sec, "M_bins"] = 12
+        opts[sec, "compute_lensing_1h"] = True
+        opts[sec, "compute_lensing_2h"] = False
+        opts[sec, "compute_max1h2h"] = False
+        opts[sec, "conc_model"] = conc_model
+        opts[sec, "conc_mdef"] = conc_mdef
+        opts[sec, "z_halo"] = float(z_halo)
+        opts[sec, "concentration_amplitude"] = float(c_amp_ini)
+        return opts
+
+    def test_duffy_200m_is_omega_m_independent_and_sampled_c_amp_scales_profile(self):
+        import halo_model_cosmosis as hmc
+
+        opts = self._make_options(conc_model="Duffy08", conc_mdef="200m", z_halo=0.4, c_amp_ini=1.2)
+        cfg = hmc.setup(opts)
+
+        b18 = self._make_block(omega_m=0.18, c_amp=1.0)
+        b35 = self._make_block(omega_m=0.35, c_amp=1.0)
+        b085 = self._make_block(omega_m=0.30, c_amp=0.85)
+
+        hmc.execute(b18, cfg)
+        hmc.execute(b35, cfg)
+        hmc.execute(b085, cfg)
+
+        c18 = np.asarray(b18["haloModel", "concentration"])
+        c35 = np.asarray(b35["haloModel", "concentration"])
+        c085 = np.asarray(b085["haloModel", "concentration"])
+        m_h = np.asarray(b18["haloModel", "m_h"])
+        expected = 10.14 * (m_h / 2.0e12) ** (-0.081) * (1.4) ** (-1.01)
+
+        # Sampled c_amp=1.0 overrides .ini concentration_amplitude=1.2, and
+        # Duffy08 200m is strictly independent of omega_m.
+        np.testing.assert_allclose(c18, expected, rtol=1e-12)
+        np.testing.assert_array_equal(c18, c35)
+        np.testing.assert_allclose(c085, 0.85 * c18, rtol=1e-12)
+
+        # Scaling c -> 0.85 c softens the inner 1-halo DeltaSigma.
+        d1 = np.asarray(self._make_block_and_run_dsigma(hmc, cfg, omega_m=0.30, c_amp=1.0))
+        d085 = np.asarray(b085["haloModel", "dSigma_nfw"])
+        self.assertTrue(np.all(d085[:, 0] < d1[:, 0]))
+
+        b_bad = self._make_block(omega_m=0.30, c_amp=0.0)
+        with self.assertRaises(ValueError):
+            hmc.execute(b_bad, cfg)
+
+    def _make_block_and_run_dsigma(self, hmc, cfg, omega_m, c_amp):
+        b = self._make_block(omega_m=omega_m, c_amp=c_amp)
+        hmc.execute(b, cfg)
+        return b["haloModel", "dSigma_nfw"]
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

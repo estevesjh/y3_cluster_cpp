@@ -104,8 +104,8 @@ class lensingModel(object):
             else:
                 self.c = child18_mass_concentration(M, z, halo_sample=halo_sample)
         
-        elif model_name=='Duffy08':
-            self.c = duffy_concentration_relation(M, z_eff=z)
+        elif model_name == 'Duffy08':
+            self.c = duffy_concentration_relation(M, z_eff=z, conc_mdef=mdef)
         else:
             raise Exception('Unknown mass-concentration model, %s.' % (model_name))
         return self.c
@@ -804,10 +804,27 @@ def peakHeight_nonLinearMass(z):
     """
     return 10**(12.5-1.5*z)
 
-def duffy_concentration_relation(m_h, z_eff=0.4):
-    a_eff = 1/(1+z_eff)
-    m_h_pivot = 2e12
-    return 7.85*np.power(m_h/m_h_pivot,-0.081)*np.power(a_eff,0.71)
+DUFFY08_TABLE1 = {
+    "200c": (5.71, -0.084, -0.47),
+    "vir":  (7.85, -0.081, -0.71),
+    "200m": (10.14, -0.081, -1.01),
+}
+
+
+def duffy_concentration_relation(m_h, z_eff=0.4, conc_mdef=None):
+    """Duffy et al. (2008, Table 1 full sample) power-law c(M, z).
+
+    Cosmology-independent fit evaluated on the specified mass definition
+    (defaulting to the legacy 'vir' coefficients when conc_mdef is None).
+    """
+    mdef = "vir" if conc_mdef is None else str(conc_mdef).strip().lower()
+    if mdef not in DUFFY08_TABLE1:
+        raise ValueError(
+            f"duffy_concentration_relation: conc_mdef must be one of {tuple(DUFFY08_TABLE1)}, got {conc_mdef!r}"
+        )
+    amp, slope, z_exp = DUFFY08_TABLE1[mdef]
+    m_h_pivot = 2.0e12
+    return amp * np.power(m_h / m_h_pivot, slope) * np.power(1.0 + z_eff, z_exp)
 
 def scaleShiftCosmo(znew, cosmo, eps=1e-9):
     """Scale Shift Cosmology
