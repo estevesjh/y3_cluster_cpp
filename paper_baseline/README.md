@@ -11,6 +11,7 @@ All emulator paths use `${CAMB_EMULATOR_DIR}`, and all repo paths use `${Y3_CLUS
 | Config | `reduced_shear` | `apply_photoz_delta` | `propagate_boost_cov` | `apply_cosmo_rescale` | Values / Priors | Output / Chain Dir |
 |---|---:|---:|---:|---:|---|---|
 | `paper_baseline.ini` | `T` | `T` | `T` | `T` | `values_paper_baseline.ini` / `priors_paper_baseline.ini` (`c_amp`, `u_pz`) | `chains/paper_baseline` |
+| `paper_baseline_y1g6p.ini` | `T` | `T` *(mean 0)* | `T` | `T` | `values_paper_baseline.ini` / `priors_paper_baseline.ini` (`y1g6p` `scrit_inv`, `z_src_eff`) | `chains/paper_baseline_y1g6p` |
 | `ablations/paper_baseline_noRedShear.ini` | `F` | `T` | `T` | `T` | `values_paper_baseline.ini` / `priors_paper_baseline.ini` | `chains/paper_baseline_noRedShear` |
 | `ablations/paper_baseline_noPhotozDelta.ini` | `T` | `F` | `T` | `T` | `ablations/values_noPhotozDelta.ini` / `ablations/priors_noPhotozDelta.ini` (`c_amp`, no `u_pz`) | `chains/paper_baseline_noPhotozDelta` |
 | `ablations/paper_baseline_noBoostCov.ini` | `T` | `T` | `F` | `T` | `values_paper_baseline.ini` / `priors_paper_baseline.ini` | `chains/paper_baseline_noBoostCov` |
@@ -18,10 +19,10 @@ All emulator paths use `${CAMB_EMULATOR_DIR}`, and all repo paths use `${Y3_CLUS
 | `ablations/paper_baseline_legacyY1.ini` | `F` | `F` | `F` | `F` | `Y1_real_cM` values/priors (`Child18`, fixed `c_amp = 1`, no `u_pz`) | `chains/paper_baseline_legacyY1` |
 
 Common settings:
-- Active 5 configs (`paper_baseline.ini` + 4 systematics ablations): `conc_model = Duffy08`, `conc_mdef = 200m`, `z_halo = 0.4`, `[concentration] c_amp ~ U[0.4, 1.4]`. Legacy Y1 pin preserves `conc_model = Child18` (`c_amp = 1`).
+- Active `paper_baseline` configs (`paper_baseline.ini`, `paper_baseline_y1g6p.ini`, and 4 systematics ablations): `conc_model = Duffy08`, `conc_mdef = 200m`, `z_halo = 0.4`, `[concentration] c_amp ~ U[0.4, 1.4]`. Legacy Y1 pin preserves `conc_model = Child18` (`c_amp = 1`).
 - `apply_boost = T`, `apply_shear_m = T` ($m \sim \mathcal{N}(0.012, 0.013)$ for Y1), `bsel = T` (`Costanzi26`), `miscentering = T` ($f_{\mathrm{mis}} \sim \mathcal{N}(0.25, 0.08)$, $\tau_{\mathrm{mis}} \sim \mathcal{N}(0.17, 0.04)$).
-- `[Shear1h2hMax] scrit_inv_bins = 2.911e-4 3.741e-4 4.125e-4` ($[\mathrm{pc}^2/(h\,M_\odot)]$, comoving).
-- `[likelihoods] cosmo_rescale_z = 0.275 0.425 0.575`, `cosmo_rescale_zsrc = 0.5883 0.7487 0.8824`, `cosmo_rescale_om_fid = 0.30`.
+- Y1 BPZ defaults (`paper_baseline.ini` + ablations): `[Shear1h2hMax] scrit_inv_bins = 2.911e-4 3.741e-4 4.125e-4`, `photoz_delta_mean = 0.009 0.002 0.004`, `cosmo_rescale_zsrc = 0.5883 0.7487 0.8824`.
+- **Y1 G6p (`paper_baseline_y1g6p.ini`, Y6 Gold DNF):** `scrit_inv_bins = 3.077e-4 4.004e-4 4.428e-4`, `photoz_delta_mean = 0.0 0.0 0.0`, `photoz_delta_sigma = 0.021 0.020 0.022`, `cosmo_rescale_zsrc = 0.6295 0.7914 0.9190`, `dv_y1g6p_real.npz`.
 
 ---
 
