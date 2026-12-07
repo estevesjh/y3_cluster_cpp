@@ -20,7 +20,7 @@ Common settings:
 - Active 4 configs (`paper_baseline.ini` + 3 systematics ablations): `conc_model = Duffy08`, `conc_mdef = 200m`, `z_halo = 0.4`, `[concentration] c_amp ~ U[0.4, 1.4]`, `y1g6p` datavector (`dv_y1g6p_real.npz`), `scrit_inv_bins = 3.077e-4 4.004e-4 4.428e-4`, `photoz_delta_mean = 0.0 0.0 0.0`, `photoz_delta_sigma = 0.021 0.020 0.022`, `cosmo_rescale_zsrc = 0.6295 0.7914 0.9190`.
 - McClintock+19 joint boost likelihood: separate `boost_factor_likelihood` (`src/pipelines/systematics/boost_factor/bf_likelihood_improved.py`) fitted jointly against `data/y1_real/boost_data/boost_data_y1g6p.npz` (full 8×8 jackknife covariances in `cMpc/h`) using `fast_slow = T` (`first_fast_module = boost_factor_likelihood`, `fast_fraction = 0.5`), while `[likelihoods] apply_boost_model = T` multiplies `data_Shear` by $B(R; r_s, b_0)$ and scales $C_{\mathrm{Shear}}^{-1}$ consistently without inflating $C_{\mathrm{Shear}}$. Flat boxes in `[boost_factor_params]` avoid double-counting.
 - Legacy Y1 pin (`ablations/paper_baseline_legacyY1.ini`): preserves `dv_y1_real.npz` (Y1 BPZ `2.911e-4 3.741e-4 4.125e-4`, `z_src_eff = 0.5883 0.7487 0.8824`), static `apply_boost = T`, and `conc_model = Child18` (`c_amp = 1`).
-- `apply_shear_m = T` ($m \sim \mathcal{N}(0.012, 0.013)$ for Y1), `bsel = T` (`Costanzi26`), `miscentering = T` ($f_{\mathrm{mis}} \sim \mathcal{N}(0.25, 0.08)$, $\tau_{\mathrm{mis}} \sim \mathcal{N}(0.17, 0.04)$).
+- `apply_shear_m = T` ($m \sim \mathcal{N}(0.012, 0.013)$ for Y1), `bsel = T` (`Costanzi26`), `miscentering = T` (Zhang+19 DES Y1 Chandra/XMM X-ray prior: $f_{\mathrm{mis}} \sim \mathcal{N}(0.17, 0.05)$, $\tau_{\mathrm{mis}} \sim \mathcal{N}(0.17, 0.04)$).
 
 ---
 
