@@ -113,19 +113,20 @@ and the radial scale cut:
    ($\delta(z) = 0$ when `F`). `photoz_delta_mean` and
    `photoz_delta_sigma` default to the three DES Y1 redshift-bin values
    `"0.009 0.002 0.004"` and `"0.021 0.020 0.022"`.
-3. **Boost-factor dilution and covariance propagation
-   (`apply_boost = T`, `propagate_boost_cov = T`):**
-   When `apply_boost = T`, the theory shear is divided by `boost_B`
-   (read from the `.npz` file with the same shape as `data_Shear`),
-   diluting the model to match raw, boost-uncorrected measurements
-   $\Delta\Sigma_{\rm obs} = \Delta\Sigma / B(R)$. When
-   `propagate_boost_cov = T` (requires `apply_boost = T`), the boost
-   uncertainty is propagated to first order at `setup()` — before radial
-   scale cuts and the `log_space` delta-method transform — using
-   $\mathbf{s} = d_{\rm Shear} / B$: either $C_{\rm eff} = C_{\rm Shear} + \mathrm{diag}(\mathbf{s})\, C_{\rm boost}\, \mathrm{diag}(\mathbf{s})$
-   from `.npz` key `cov_boost` (`(N_shear, N_shear)`), or diagonal
-   variance $(s_i\,\sigma_{B,i})^2$ from `.npz` key `boost_err`
-   (`(N_shear,)`).
+3. **Boost-factor de-dilution applied to data
+   (`apply_boost_model = T`, legacy `apply_boost = T`):**
+   Following McClintock+19 Eqs. (11) & (26)–(28), the boost factor is applied
+   to the **data** (not the theory model), while $C_{\rm Shear}$ remains purely
+   the lensing covariance (boost uncertainties come from the separate
+   `boost_factor_likelihood` module in a joint likelihood with `fast_slow = T`).
+   With `apply_boost_model = T`, $B_k(R; r_{s,k}, b_{0,k})$ is evaluated on
+   `shear_R_data` (`cMpc/h`) from `[boost_factor_params]` and applied as
+   $\mathbf{d}_{\rm corr} = \mathbf{B} \odot \mathbf{d}_{\rm raw}$ with
+   $C_{\rm corr}^{-1} = \mathrm{diag}(\mathbf{B}^{-1})\, C_{\rm raw}^{-1}\, \mathrm{diag}(\mathbf{B}^{-1})$
+   (or $\mathbf{d}_{\rm eff} = \ln(\mathbf{B}\odot\mathbf{d}_{\rm raw})$ with
+   unchanged delta-method $C_y^{-1}$ when `log_space = T`). Setting legacy
+   `apply_boost = T` applies static `.npz` `boost_B` to the data the same way;
+   setting `propagate_boost_cov = T` raises `ValueError`.
 
 Shapes are hard-asserted at setup and on every DataBlock read, so
 mismatches abort before an MCMC starts. In `log_space` mode the Gaussian
@@ -175,8 +176,9 @@ log_space = F
 | `apply_photoz_delta` | add correlated per-$z$-bin $\delta(z) = \delta_{\rm mean}(z) + \delta_\sigma(z)\,u_{\rm pz}$ | — | F |
 | `photoz_delta_mean` | 3-entry $\delta_{\rm mean}(z)$ per $z$ bin | — | `0.009 0.002 0.004` |
 | `photoz_delta_sigma` | 3-entry $\delta_\sigma(z)$ per $z$ bin | — | `0.021 0.020 0.022` |
-| `apply_boost` | divide theory shear by `.npz` `boost_B` | — | F |
-| `propagate_boost_cov` | propagate `.npz` `cov_boost` or `boost_err` into `invcov_Shear` (requires `apply_boost = T`) | — | F |
+| `apply_boost` | multiply `data_Shear` by static `.npz` `boost_B` (and scale `invcov_Shear` consistently) | — | F |
+| `apply_boost_model` | multiply `data_Shear` by parametric $B(R; r_s, b_0)$ from `[boost_param_section]` | — | F |
+| `boost_param_section` | DataBlock section holding `logrs_l*_z*`, `logb0_l*_z*` for `apply_boost_model = T` | — | `boost_factor_params` |
 | `apply_cosmo_rescale` | rescale theory radii and amplitude for `xpipe` fiducial cosmology | — | F |
 | `cosmo_rescale_om_fid` | fiducial $\Omega_{m,\rm fid}$ for `apply_cosmo_rescale` | — | 0.30 |
 | `cosmo_rescale_z` | 3-entry lens redshifts $z_l$ per $z$ bin | — | `0.275 0.425 0.575` |
@@ -189,9 +191,8 @@ Expected `.npz` keys: `data_NC (12,)`, `invcov_NC`, `data_Shear`,
 Optional `.npz` keys consumed when present or enabled: `shear_R_data`
 (shape `(12, n_d)` in cMpc/$h$ for data-radius log-log interpolation;
 incompatible with `shear_r_min`/`shear_r_max`), `z_src_eff` (3-entry
-source redshifts for `apply_cosmo_rescale`), `boost_B` (required when
-`apply_boost = T`), and `cov_boost` or `boost_err` (required when
-`propagate_boost_cov = T`). Extra keys (e.g. the embedded
+source redshifts for `apply_cosmo_rescale`), and `boost_B` (required when
+`apply_boost = T`). Extra keys (e.g. the embedded
 `fiducial_param_*` truth in the Buzzard file) are ignored.
 
 ## DataBlock inputs
@@ -212,12 +213,12 @@ source redshifts for `apply_cosmo_rescale`), `boost_B` (required when
 |---|---|---|---|
 | `likelihoods/likelihoods_like` | Gaussian $\log L$ | scalar | sampler |
 
-The DataBlock `boost_factor/*` section published by
-{doc}`../systematics/boost_factor` is still **not** read by this
-likelihood; instead, `likelihood_cp.py` (and `likelihood_cp_selfcheck.py`)
-reads precomputed `boost_B` and optional `cov_boost`/`boost_err` directly
-from the `.npz` data-vector file when `apply_boost = T` and
-`propagate_boost_cov = T`.
+In joint-likelihood runs, boost-factor parameters are constrained by the
+separate {doc}`../systematics/boost_factor` (`bf_likelihood_improved.py`)
+module against full 8×8 jackknife covariances, while `likelihood_cp.py`
+and `likelihood_cp_selfcheck.py` apply the same parametric $B(R; r_s, b_0)$
+directly to `data_Shear` (via `apply_boost_model = T`) or fall back to
+static `.npz` `boost_B` (`apply_boost = T`).
 
 [likelihood_cp_src]:
   https://github.com/estevesjh/y3_cluster_cpp/blob/master/src/pipelines/buzzard/likelihoods/likelihood_cp.py

@@ -65,10 +65,26 @@ once in setup().
 
 from __future__ import annotations
 
+import importlib.util
+from pathlib import Path
 import numpy as np
 from cosmosis.datablock import option_section
 
 _NC_N_BINS = 12
+
+
+def _load_evaluate_boost_fn():
+    bf_path = (
+        Path(__file__).resolve().parents[2]
+        / "systematics" / "boost_factor" / "bf_likelihood_improved.py"
+    )
+    spec = importlib.util.spec_from_file_location("_bf_likelihood_improved", bf_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.evaluate_boost_vector_on_radii
+
+
+_evaluate_boost_vector_on_radii = _load_evaluate_boost_fn()
 
 
 def _chi2(delta: np.ndarray, invcov: np.ndarray) -> float:
@@ -133,19 +149,37 @@ def setup(options):
     config["shear_max_section"] = options.get_string(
         option_section, "shear_max_section", default="")
 
-    # Optional boost-factor dilution (apply_boost = T): the data vector is the raw,
-    # boost-uncorrected shear, Delta_Sigma_obs = Delta_Sigma / B(R), so the theory is
-    # divided by the same B(R), read per (bin, R) from the data file key "boost_B"
-    # (same layout as data_Shear). Default F: no change to existing runs.
+    # Boost-factor handling (McClintock+19 philosophy: boost is applied to DATA, not theory).
+    # propagate_boost_cov was removed: uncertainty on B(R) is propagated via the separate
+    # boost_factor_likelihood module rather than inflating C_Shear.
+    if bool(options.get_bool(option_section, "propagate_boost_cov", default=False)):
+        raise ValueError(
+            "likelihood_cp: propagate_boost_cov has been removed; use the separate "
+            "boost_factor_likelihood module with apply_boost_model = T (McClintock+19 "
+            "joint likelihood)."
+        )
+
+    apply_boost_static = bool(options.get_bool(option_section, "apply_boost", default=False))
+    apply_boost_model = bool(options.get_bool(option_section, "apply_boost_model", default=False))
+    if apply_boost_static and apply_boost_model:
+        raise ValueError(
+            "likelihood_cp: cannot set both apply_boost = T and apply_boost_model = T"
+        )
+
     config["boost_B"] = None
-    if bool(options.get_bool(option_section, "apply_boost", default=False)):
+    if apply_boost_static:
         if "boost_B" not in vec.files:
             raise ValueError(f"likelihood_cp: apply_boost = T but {fname} has no 'boost_B'")
         config["boost_B"] = np.asarray(vec["boost_B"], dtype=float).ravel()
         if config["boost_B"].shape != data_shear.shape:
             raise ValueError("likelihood_cp: boost_B must have the shape of data_Shear")
-        print(f"[likelihood_cp] apply_boost: theory shear divided by boost_B "
+        print(f"[likelihood_cp] apply_boost (legacy static): data shear multiplied by boost_B "
               f"(range {config['boost_B'].min():.3f} - {config['boost_B'].max():.3f})")
+
+    config["apply_boost_model"] = apply_boost_model
+    config["boost_param_section"] = options.get_string(
+        option_section, "boost_param_section", default="boost_factor_params")
+    config["boost_R_data"] = None
 
     # Optional multiplicative shear bias (apply_shear_m = T): the measured profiles carry
     # gamma_meas = (1 + m) gamma_true (no m correction baked in, e.g. Johnny's DES Y1 xpipe
@@ -178,19 +212,6 @@ def setup(options):
     if config["apply_photoz_delta"]:
         print("[likelihood_cp] apply_photoz_delta: A_m(z) = 1 + m + delta(z) "
               f"mean={pz_mean.tolist()} sigma={pz_sigma.tolist()}")
-
-    # Optional boost-factor covariance propagation (propagate_boost_cov = T):
-    # first-order propagation of cov_boost or boost_err into Shear covariance
-    # before cuts / log-space transform. Default F: no change to existing runs.
-    config["propagate_boost_cov"] = bool(options.get_bool(
-        option_section, "propagate_boost_cov", default=False))
-    if config["propagate_boost_cov"]:
-        if config["boost_B"] is None:
-            raise ValueError("likelihood_cp: propagate_boost_cov = T requires apply_boost = T")
-        if "cov_boost" not in vec.files and "boost_err" not in vec.files:
-            raise ValueError(
-                f"likelihood_cp: propagate_boost_cov = T but {fname} has neither "
-                "'cov_boost' nor 'boost_err'")
 
     # Optional shear scale cut (the Buzzard scale-split runs): keep only
     # radii with shear_r_min <= r_perp <= shear_r_max [cMpc/h]. The full
@@ -246,6 +267,20 @@ def setup(options):
     if config["shear_cut_active"] and not keep_r.any():
         raise ValueError("likelihood_cp: shear scale cut removes every "
                          f"radius ({shear_r_min}, {shear_r_max})")
+
+    if config["apply_boost_model"]:
+        if "shear_R_data" in vec.files:
+            R_boost_2d = np.asarray(vec["shear_R_data"], dtype=float)
+        elif data_shear.size // _NC_N_BINS == r_grid.size:
+            R_boost_2d = np.tile(r_grid, (_NC_N_BINS, 1))
+        else:
+            raise ValueError(
+                "likelihood_cp: apply_boost_model = T requires 'shear_R_data' in DV "
+                "or data_Shear matching shear_r_perp grid"
+            )
+        config["boost_R_data"] = R_boost_2d
+        print(f"[likelihood_cp] apply_boost_model: data shear multiplied by parametric "
+              f"B(R; rs, b0) from [{config['boost_param_section']}] on shape {R_boost_2d.shape}")
 
     # Optional cosmology-dependent xpipe geometry & radial rescaling (apply_cosmo_rescale = T):
     # xpipe measures physical R_fid and DeltaSigma_xpipe assuming fixed fiducial (Om_fid, h_fid).
@@ -339,28 +374,6 @@ def setup(options):
             raise ValueError(
                 f"likelihood_cp: invcov_{name} dense has shape {ic.shape}, "
                 f"expected ({expected_n},{expected_n})")
-        if name == "Shear" and config["propagate_boost_cov"]:
-            scale = d / config["boost_B"]
-            if "cov_boost" in vec.files:
-                cov_B = np.asarray(vec["cov_boost"], dtype=float)
-                if cov_B.shape != (expected_n, expected_n):
-                    raise ValueError(
-                        f"likelihood_cp: cov_boost has shape {cov_B.shape}, "
-                        f"expected ({expected_n},{expected_n})")
-                cov_s = np.diag(1.0 / ic) if ic.ndim == 1 else np.linalg.inv(ic)
-                cov_eff = cov_s + (scale[:, None] * cov_B * scale[None, :])
-                ic = np.linalg.inv(cov_eff)
-            else:
-                boost_err = np.asarray(vec["boost_err"], dtype=float).ravel()
-                if boost_err.shape != (expected_n,):
-                    raise ValueError(
-                        f"likelihood_cp: boost_err has shape {boost_err.shape}, "
-                        f"expected ({expected_n},)")
-                if ic.ndim == 1:
-                    ic = 1.0 / (1.0 / ic + (scale * boost_err) ** 2)
-                else:
-                    cov_eff = np.linalg.inv(ic) + np.diag((scale * boost_err) ** 2)
-                    ic = np.linalg.inv(cov_eff)
         if name == "Shear" and config["shear_cut_active"]:
             m = config["shear_mask"]
             d = d[m]
@@ -369,6 +382,8 @@ def setup(options):
             else:
                 cov = np.linalg.inv(ic)
                 ic = np.linalg.inv(cov[np.ix_(m, m)])
+        if name == "Shear":
+            config["data_Shear_raw"] = d.copy()
         if log_space:
             # store ln(data) and the delta-method invcov; both fixed
             # across the chain (linearized about the data, not theory).
@@ -511,12 +526,37 @@ def execute(block, config):
             Am_bin = np.full(_NC_N_BINS, 1.0 + m_val)
         n_r_curr = Shear_theory.size // _NC_N_BINS
         Shear_theory = Shear_theory * np.repeat(Am_bin, n_r_curr)
-    if config["boost_B"] is not None:                          # boost dilution (apply_boost)
-        Shear_theory = Shear_theory / config["boost_B"]
     if config["shear_cut_active"]:
         Shear_theory = Shear_theory[config["shear_mask"]]
-    delta_Shear = _residual(config["data_Shear"], Shear_theory, log_space)
-    parts["Shear"] = -0.5 * _chi2(delta_Shear, config["invcov_Shear"])
+
+    # Boost factor applied to DATA (McClintock+19): d_corr = B * d_raw,
+    # C_corr^{-1} = diag(B^{-1}) C_raw^{-1} diag(B^{-1}) so chi2 is exact and free of B^2 bias.
+    B_vec = None
+    if config["apply_boost_model"]:
+        B_vec = _evaluate_boost_vector_on_radii(
+            block, config["boost_R_data"], param_section=config["boost_param_section"]
+        )
+    elif config["boost_B"] is not None:
+        B_vec = config["boost_B"]
+
+    if B_vec is not None:
+        if config["shear_cut_active"]:
+            B_vec = B_vec[config["shear_mask"]]
+        data_boosted = config["data_Shear_raw"] * B_vec
+        if log_space:
+            data_eff = np.log(data_boosted)
+            ic_eff = config["invcov_Shear"]
+        else:
+            data_eff = data_boosted
+            inv_B = 1.0 / B_vec
+            ic = config["invcov_Shear"]
+            ic_eff = ic * (inv_B * inv_B) if ic.ndim == 1 else ic * (inv_B[:, None] * inv_B[None, :])
+    else:
+        data_eff = config["data_Shear"]
+        ic_eff = config["invcov_Shear"]
+
+    delta_Shear = _residual(data_eff, Shear_theory, log_space)
+    parts["Shear"] = -0.5 * _chi2(delta_Shear, ic_eff)
     logL += parts["Shear"]
 
     if config["verbose"]:

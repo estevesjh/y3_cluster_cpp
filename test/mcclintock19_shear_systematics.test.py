@@ -216,8 +216,8 @@ class TestPhotozAndAmSystematics(unittest.TestCase):
             np.testing.assert_allclose(cfg["cosmo_rescale"]["zs"], [0.5883, 0.7487, 0.8824])
 
 
-class TestBoostCovariancePropagation(unittest.TestCase):
-    """Test propagate_boost_cov = T for 1D boost_err and 2D cov_boost."""
+class TestMcClintockJointBoostLikelihood(unittest.TestCase):
+    """Test McClintock+19 joint boost likelihood and data-side apply_boost_model."""
 
     @classmethod
     def setUpClass(cls):
@@ -227,17 +227,51 @@ class TestBoostCovariancePropagation(unittest.TestCase):
         cls.lk_sc = _load_module(
             "src/pipelines/buzzard/likelihoods/likelihood_cp_selfcheck.py",
             "likelihood_cp_sc_boost")
+        cls.bf = _load_module(
+            "src/pipelines/systematics/boost_factor/bf_likelihood_improved.py",
+            "bf_likelihood_improved_test")
         cls.tmp = tempfile.TemporaryDirectory()
         rng = np.random.default_rng(9)
         cls.NC = rng.uniform(100.0, 500.0, N_BINS)
-        cls.theory_raw = rng.uniform(1.0, 20.0, N_BINS * N_R)
-        cls.boost_B = rng.uniform(1.01, 1.35, N_BINS * N_R)
-        cls.data_shear = cls.theory_raw / cls.boost_B + 0.1
-        cls.cov_s = np.diag(rng.uniform(0.05, 0.25, N_BINS * N_R))
-        cls.boost_err = rng.uniform(0.01, 0.05, N_BINS * N_R)
-        a = rng.normal(0.0, 0.02, (N_BINS * N_R, N_BINS * N_R))
-        cls.cov_boost = (
-            a @ a.T / (N_BINS * N_R) + np.diag(cls.boost_err ** 2)
+        cls.R_10 = np.array([
+            0.20000, 0.28599, 0.40896, 0.58480, 0.83625,
+            1.19581, 1.70998, 2.44521, 3.49658, 5.00000,
+        ])
+        cls.R_8 = cls.R_10[:8]
+        cls.logrs = rng.uniform(-0.35, 0.15, N_BINS)
+        cls.logb0 = rng.uniform(-1.3, -0.6, N_BINS)
+        cls.B_10 = np.array([
+            cls.bf.boost_factor_model(cls.R_10, 10.0**cls.logrs[i], 10.0**cls.logb0[i])
+            for i in range(N_BINS)
+        ]).ravel()
+        cls.theory_raw_10 = rng.uniform(2.0, 20.0, N_BINS * 10)
+        cls.data_shear_raw_10 = cls.theory_raw_10 / cls.B_10 + 0.15
+        cls.cov_s_10 = np.diag(rng.uniform(0.05, 0.25, N_BINS * 10))
+        a = rng.normal(0.0, 0.03, (N_BINS * 10, N_BINS * 10))
+        cls.cov_s_10_dense = (a @ a.T / (N_BINS * 10)) + cls.cov_s_10
+
+        # Synthetic 8x8 boost bundle for self-contained testing
+        cls.z_eff = np.array([0.275, 0.275, 0.275, 0.275,
+                              0.425, 0.425, 0.425, 0.425,
+                              0.575, 0.575, 0.575, 0.575])
+        R_pMpc = np.zeros((N_BINS, 8))
+        R_cMpch = np.zeros((N_BINS, 8))
+        B_data = np.zeros((N_BINS, 8))
+        cov_B = np.zeros((N_BINS, 8, 8))
+        for i in range(N_BINS):
+            scale = 0.70 * (1.0 + cls.z_eff[i])
+            R_cMpch[i] = cls.R_8
+            R_pMpc[i] = cls.R_8 / scale
+            B_true_8 = cls.bf.boost_factor_model(
+                cls.R_8, 10.0**cls.logrs[i], 10.0**cls.logb0[i])
+            B_data[i] = B_true_8 + rng.normal(0.0, 0.005, size=8)
+            m8 = rng.normal(0.0, 0.004, (8, 8))
+            cov_B[i] = (m8 @ m8.T / 8.0) + np.diag(np.full(8, 2e-5))
+        cls.bundle_path = Path(cls.tmp.name) / "boost_bundle_synth.npz"
+        np.savez(
+            cls.bundle_path,
+            R_pMpc=R_pMpc, R_cMpch=R_cMpch, B_data=B_data, cov_B=cov_B,
+            z_eff=cls.z_eff,
         )
 
     @classmethod
@@ -249,75 +283,142 @@ class TestBoostCovariancePropagation(unittest.TestCase):
         o[option_section, "filename"] = str(dv)
         o[option_section, "num_counts_section"] = "numcounts"
         o[option_section, "shear_max_section"] = "shear1h2h_max"
-        o[option_section, "apply_boost"] = True
+        o[option_section, "shear_r_perp"] = self.R_10
         for k, v in kw.items():
             o[option_section, k] = v
         return o
 
-    def _block(self) -> DataBlock:
+    def _block(self, n_r: int, theory_vec: np.ndarray) -> DataBlock:
         b = DataBlock()
         b["numcounts", "vals"] = self.NC
-        b["shear1h2h_max", "vals"] = self.theory_raw * np.repeat(self.NC, N_R)
+        b["shear1h2h_max", "vals"] = theory_vec * np.repeat(self.NC, n_r)
+        for z in range(3):
+            for l in range(4):
+                ij = z * 4 + l
+                b["boost_factor_params", f"logrs_l{l}_z{z}"] = float(self.logrs[ij])
+                b["boost_factor_params", f"logb0_l{l}_z{z}"] = float(self.logb0[ij])
         return b
 
-    def test_1d_and_2d_boost_cov_exact(self):
-        n = N_BINS * N_R
-        invcov_1d = 1.0 / np.diag(self.cov_s)
-        dv1 = Path(self.tmp.name) / "dv_1d.npz"
+    def test_propagate_boost_cov_removed_and_mutual_exclusivity(self):
+        dv = Path(self.tmp.name) / "dv_err.npz"
         np.savez(
-            dv1, data_NC=self.NC, invcov_NC=np.ones(N_BINS),
-            data_Shear=self.data_shear, invcov_Shear=invcov_1d,
-            boost_B=self.boost_B, boost_err=self.boost_err,
+            dv, data_NC=self.NC, invcov_NC=np.ones(N_BINS),
+            data_Shear=self.data_shear_raw_10,
+            invcov_Shear=1.0 / np.diag(self.cov_s_10),
+            boost_B=self.B_10,
         )
-        scale = self.data_shear / self.boost_B
-        expected_1d = 1.0 / (
-            np.diag(self.cov_s) + (scale * self.boost_err) ** 2)
+        for mod in (self.lk, self.lk_sc):
+            with self.assertRaises(ValueError):
+                mod.setup(self._opts(dv, apply_boost=True, propagate_boost_cov=True))
+            with self.assertRaises(ValueError):
+                mod.setup(self._opts(dv, propagate_boost_cov=True))
+            with self.assertRaises(ValueError):
+                mod.setup(self._opts(dv, apply_boost=True, apply_boost_model=True))
 
-        dv2 = Path(self.tmp.name) / "dv_2d.npz"
+    def test_apply_boost_model_exact_data_side_math_1d_2d_log_cuts_dropbins(self):
+        dv_1d = Path(self.tmp.name) / "dv_1d.npz"
         np.savez(
-            dv2, data_NC=self.NC, invcov_NC=np.ones(N_BINS),
-            data_Shear=self.data_shear, invcov_Shear=np.linalg.inv(self.cov_s),
-            boost_B=self.boost_B, cov_boost=self.cov_boost,
+            dv_1d, data_NC=self.NC, invcov_NC=np.ones(N_BINS),
+            data_Shear=self.data_shear_raw_10,
+            invcov_Shear=1.0 / np.diag(self.cov_s_10),
         )
-        cov_eff_2d = self.cov_s + (scale[:, None] * self.cov_boost * scale[None, :])
-        expected_2d = np.linalg.inv(cov_eff_2d)
+        dv_2d = Path(self.tmp.name) / "dv_2d.npz"
+        invcov_2d = np.linalg.inv(self.cov_s_10_dense)
+        np.savez(
+            dv_2d, data_NC=self.NC, invcov_NC=np.ones(N_BINS),
+            data_Shear=self.data_shear_raw_10,
+            invcov_Shear=invcov_2d,
+        )
+
+        # Reference chi2 on raw data with th/B: identically equal to (B*d_raw - th)^T [B^{-1} C^{-1} B^{-1}] (B*d_raw - th)
+        delta_ref = self.data_shear_raw_10 - (self.theory_raw_10 / self.B_10)
+        ll_1d_ref = -0.5 * float(np.sum((delta_ref ** 2) / np.diag(self.cov_s_10)))
+        ll_2d_ref = -0.5 * float(delta_ref @ invcov_2d @ delta_ref)
+
+        # Scale cut R in [0.4, 2.5]
+        keep_r = (self.R_10 >= 0.4) & (self.R_10 <= 2.5)
+        mask = np.tile(keep_r, N_BINS)
+        invcov_cut = np.linalg.inv(self.cov_s_10_dense[np.ix_(mask, mask)])
+        delta_cut = delta_ref[mask]
+        ll_cut_ref = -0.5 * float(delta_cut @ invcov_cut @ delta_cut)
+
+        # Log space
+        delta_log = np.log(self.data_shear_raw_10 * self.B_10) - np.log(self.theory_raw_10)
+        ic_log = invcov_2d * np.outer(self.data_shear_raw_10, self.data_shear_raw_10)
+        ll_log_ref = -0.5 * float(delta_log @ ic_log @ delta_log)
 
         for mod in (self.lk, self.lk_sc):
-            cfg_no = mod.setup(self._opts(dv1, propagate_boost_cov=False))
-            cfg_1d = mod.setup(self._opts(dv1, propagate_boost_cov=True))
-            np.testing.assert_allclose(cfg_1d["invcov_Shear"], expected_1d, rtol=1e-12)
+            for opts_kw, dvp, ref in [
+                (dict(apply_boost_model=True), dv_1d, ll_1d_ref),
+                (dict(apply_boost_model=True), dv_2d, ll_2d_ref),
+                (dict(apply_boost_model=True, shear_r_min=0.4, shear_r_max=2.5), dv_2d, ll_cut_ref),
+                (dict(apply_boost_model=True, log_space=True), dv_2d, ll_log_ref),
+            ]:
+                cfg = mod.setup(self._opts(dvp, **opts_kw))
+                b = self._block(10, self.theory_raw_10)
+                mod.execute(b, cfg)
+                self.assertAlmostEqual(b["likelihoods", "likelihoods_like"], ref, places=11)
 
-            b_no, b_1d = self._block(), self._block()
-            mod.execute(b_no, cfg_no)
-            mod.execute(b_1d, cfg_1d)
-            # Larger variance -> smaller |logL|
-            self.assertGreater(
-                b_1d["likelihoods", "likelihoods_like"],
-                b_no["likelihoods", "likelihoods_like"],
-            )
+        # Selfcheck drop_bins = [0, 4, 8]
+        drop = [0, 4, 8]
+        keep_bins = np.ones(N_BINS, dtype=bool)
+        keep_bins[drop] = False
+        keep_s = np.repeat(keep_bins, 10)
+        ic_drop = np.linalg.inv(self.cov_s_10_dense[np.ix_(keep_s, keep_s)])
+        delta_drop = delta_ref[keep_s]
+        ll_drop_ref = -0.5 * float(delta_drop @ ic_drop @ delta_drop)
+        cfg_sc = self.lk_sc.setup(
+            self._opts(dv_2d, apply_boost_model=True, drop_bins=np.array(drop)))
+        b_sc = self._block(10, self.theory_raw_10)
+        self.lk_sc.execute(b_sc, cfg_sc)
+        self.assertAlmostEqual(b_sc["likelihoods", "likelihoods_like"], ll_drop_ref, places=11)
 
-            cfg_2d = mod.setup(self._opts(dv2, propagate_boost_cov=True))
-            np.testing.assert_allclose(cfg_2d["invcov_Shear"], expected_2d, rtol=1e-10)
-            b_2d = self._block()
-            mod.execute(b_2d, cfg_2d)
-            delta = np.full(n, 0.1)
-            expected_ll = -0.5 * float(delta @ expected_2d @ delta)
-            self.assertAlmostEqual(
-                b_2d["likelihoods", "likelihoods_like"], expected_ll, places=8)
+    def test_boost_likelihood_bundle_and_unit_invariance(self):
+        # Verify cMpc/h vs pMpc unit equivalence + joint execution with likelihood_cp
+        o_c = DataBlock()
+        o_c[option_section, "boost_data_file"] = str(self.bundle_path)
+        o_c[option_section, "r_units"] = "cMpc/h"
+        o_c[option_section, "n_radial_points"] = 8
+        cfg_c = self.bf.setup(o_c)
 
-    def test_missing_boost_or_cov_fails_loudly(self):
-        dv_nocov = Path(self.tmp.name) / "dv_nocov.npz"
+        o_p = DataBlock()
+        o_p[option_section, "boost_data_file"] = str(self.bundle_path)
+        o_p[option_section, "r_units"] = "pMpc"
+        o_p[option_section, "n_radial_points"] = 8
+        cfg_p = self.bf.setup(o_p)
+
+        b_c = self._block(10, self.theory_raw_10)
+        b_p = self._block(10, self.theory_raw_10)
+        for z in range(3):
+            for l in range(4):
+                ij = z * 4 + l
+                shift = np.log10(0.70 * (1.0 + self.z_eff[ij]))
+                b_p["boost_factor_params", f"logrs_l{l}_z{z}"] = float(self.logrs[ij] - shift)
+
+        self.bf.execute(b_c, cfg_c)
+        self.bf.execute(b_p, cfg_p)
+        ll_c = b_c["likelihoods", "boost_factor_likelihood_like"]
+        ll_p = b_p["likelihoods", "boost_factor_likelihood_like"]
+        self.assertAlmostEqual(ll_c, ll_p, places=11)
+
+        # Verify joint pass with likelihood_cp on the same datablock
+        dv_joint = Path(self.tmp.name) / "dv_joint.npz"
+        invcov_2d = np.linalg.inv(self.cov_s_10_dense)
         np.savez(
-            dv_nocov, data_NC=self.NC, invcov_NC=np.ones(N_BINS),
-            data_Shear=self.data_shear, invcov_Shear=np.ones(N_BINS * N_R),
-            boost_B=self.boost_B,
+            dv_joint, data_NC=self.NC, invcov_NC=np.ones(N_BINS),
+            data_Shear=self.data_shear_raw_10, invcov_Shear=invcov_2d,
         )
-        o1 = self._opts(dv_nocov, propagate_boost_cov=True)
-        with self.assertRaises(ValueError):
-            self.lk.setup(o1)
-        o2 = self._opts(dv_nocov, apply_boost=False, propagate_boost_cov=True)
-        with self.assertRaises(ValueError):
-            self.lk.setup(o2)
+        cfg_lk = self.lk.setup(self._opts(dv_joint, apply_boost_model=True))
+        self.lk.execute(b_c, cfg_lk)
+        self.assertTrue(np.isfinite(b_c["likelihoods", "boost_factor_likelihood_like"]))
+        self.assertTrue(np.isfinite(b_c["likelihoods", "likelihoods_like"]))
+
+        # Also validate local staged real bundles if present
+        for name in ("boost_data_y1g6p.npz", "boost_data_y1_bpz_tamas.npz"):
+            p = REPO / "data" / "y1_real" / "boost_data" / name
+            if p.exists():
+                bdata = self.bf.load_boost_bundle(str(p), r_units="cMpc/h", n_points=8)
+                self.assertEqual(len(bdata), N_BINS)
 
 
 class TestCosmoRescaleXpipe(unittest.TestCase):

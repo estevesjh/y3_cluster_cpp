@@ -2,7 +2,7 @@
 #SBATCH --account=des
 #SBATCH --qos=shared
 #SBATCH --constraint=cpu
-#SBATCH --array=0-4
+#SBATCH --array=0-3
 #SBATCH --nodes=1
 #SBATCH --ntasks=64
 #SBATCH --cpus-per-task=2
@@ -24,7 +24,6 @@ export CUBACORES=0
 RUN_NAMES=(
   "paper_baseline_noRedShear"
   "paper_baseline_noPhotozDelta"
-  "paper_baseline_noBoostCov"
   "paper_baseline_noCosmoRescale"
   "paper_baseline_legacyY1"
 )

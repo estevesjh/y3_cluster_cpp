@@ -524,6 +524,7 @@ def _fit_bin_task(args: tuple[str, str, int, int, int, int, int]) -> tuple[str, 
         "R_cMpch": [float(v) for v in R_cMpch],
         "B_data": [float(v) for v in B_data],
         "B_err": [float(v) for v in B_err],
+        "cov_B": cov.tolist(),
         "B_model_map": [float(v) for v in B_map],
         "B_model_q16": [float(v) for v in np.percentile(B_draws, 16.0, axis=0)],
         "B_model_q84": [float(v) for v in np.percentile(B_draws, 84.0, axis=0)],
@@ -534,6 +535,61 @@ def _fit_bin_task(args: tuple[str, str, int, int, int, int, int]) -> tuple[str, 
     }
 
     return catalog, l_cosmo, z_bin, yaml_entry, diag_entry
+
+
+def _load_bin_task(args: tuple[str, str, int, int]) -> tuple[str, int, int, dict[str, Any]]:
+    data_root_str, catalog, l_cosmo, z_bin = args
+    loaded = load_bin_boost_data(Path(data_root_str), catalog, l_cosmo, z_bin)
+    return catalog, l_cosmo, z_bin, loaded
+
+
+def export_boost_bundles(
+    export_dir: Path,
+    catalogs: list[str],
+    per_bin_data: dict[tuple[str, int, int], dict[str, Any]],
+) -> None:
+    """Write boost_data_<catalog>.npz bundles with (12, 8) R/B_data and full (12, 8, 8) cov_B."""
+    export_dir.mkdir(parents=True, exist_ok=True)
+    n_bins = N_LAMBDA_COSMO * N_Z_COSMO
+    for cat in catalogs:
+        R_pMpc = np.zeros((n_bins, N_RADIAL_FIT), dtype=np.float64)
+        R_cMpch = np.zeros((n_bins, N_RADIAL_FIT), dtype=np.float64)
+        B_data = np.zeros((n_bins, N_RADIAL_FIT), dtype=np.float64)
+        cov_B = np.zeros((n_bins, N_RADIAL_FIT, N_RADIAL_FIT), dtype=np.float64)
+        z_eff = np.zeros(n_bins, dtype=np.float64)
+        bin_labels = []
+        pz_fit_modes = []
+        for z_bin in range(N_Z_COSMO):
+            for l_cosmo in range(N_LAMBDA_COSMO):
+                ij = z_bin * N_LAMBDA_COSMO + l_cosmo
+                entry = per_bin_data[(cat, l_cosmo, z_bin)]
+                zeff = float(Z_EFF_BINS[(l_cosmo, z_bin)])
+                rp = np.asarray(entry["R_pMpc"], dtype=np.float64)
+                bd = np.asarray(entry["B_data"], dtype=np.float64)
+                cb = np.asarray(entry["cov_B"] if "cov_B" in entry else entry["cov"], dtype=np.float64)
+                R_pMpc[ij] = rp
+                R_cMpch[ij] = rp * (H_FID * (1.0 + zeff))
+                B_data[ij] = bd
+                cov_B[ij] = cb
+                z_eff[ij] = zeff
+                bin_labels.append(f"l{l_cosmo}_z{z_bin}")
+                mode = entry["diagnostics"]["pz_fit_mode"] if "diagnostics" in entry else entry["pz_fit_mode"]
+                pz_fit_modes.append(str(mode))
+
+        out_path = export_dir / f"boost_data_{cat}.npz"
+        np.savez(
+            out_path,
+            R_pMpc=R_pMpc,
+            R_cMpch=R_cMpch,
+            B_data=B_data,
+            cov_B=cov_B,
+            z_eff=z_eff,
+            bin_labels=np.asarray(bin_labels),
+            pz_fit_mode=np.asarray(pz_fit_modes),
+            catalog=np.asarray(cat),
+            description=np.asarray(CATALOG_SPECS[cat]["description"]),
+        )
+        print(f"Exported boost bundle to {out_path}")
 
 
 # ---------------------------------------------------------------------------
@@ -560,6 +616,17 @@ def main() -> None:
         help="Optional output JSON path with radial profiles & posterior curves for plotting.",
     )
     parser.add_argument(
+        "--export-boost-dir",
+        type=Path,
+        default=None,
+        help="Optional directory to write boost_data_<catalog>.npz bundles with full 8x8 covariances.",
+    )
+    parser.add_argument(
+        "--export-only",
+        action="store_true",
+        help="Only reconstruct 8x8 boost data/covariances and export .npz bundles (skip MCMC & YAML).",
+    )
+    parser.add_argument(
         "--catalogs",
         type=str,
         default="y3dnf,y1d3,y3d3,y1g6p,y3g6p,y6,y1_bpz_tamas",
@@ -575,6 +642,25 @@ def main() -> None:
     for c in catalogs:
         if c not in CATALOG_SPECS:
             raise ValueError(f"Unknown catalog '{c}'. Valid: {list(CATALOG_SPECS.keys())}")
+
+    if args.export_only:
+        if args.export_boost_dir is None:
+            raise ValueError("--export-only requires --export-boost-dir")
+        load_tasks = [
+            (str(args.data_root), cat, l_cosmo, z_bin)
+            for cat in catalogs
+            for z_bin in range(N_Z_COSMO)
+            for l_cosmo in range(N_LAMBDA_COSMO)
+        ]
+        print(f"Reconstructing 8x8 boost data & covariances for {len(load_tasks)} bins with nproc={args.nproc}...")
+        if args.nproc > 1:
+            with ProcessPoolExecutor(max_workers=args.nproc) as pool:
+                load_results = list(pool.map(_load_bin_task, load_tasks))
+        else:
+            load_results = [_load_bin_task(t) for t in load_tasks]
+        per_bin = {(cat, l_c, z_b): dat for cat, l_c, z_b, dat in load_results}
+        export_boost_bundles(args.export_boost_dir, catalogs, per_bin)
+        return
 
     tasks = []
     for cat in catalogs:
@@ -630,10 +716,12 @@ def main() -> None:
             "bins": {},
         }
 
+    per_bin_diag: dict[tuple[str, int, int], dict[str, Any]] = {}
     for cat, l_cosmo, z_bin, y_entry, d_entry in results:
         bkey = f"l{l_cosmo}_z{z_bin}"
         yaml_doc["catalogs"][cat]["bins"][bkey] = y_entry
         diag_doc["catalogs"][cat]["bins"][bkey] = d_entry
+        per_bin_diag[(cat, l_cosmo, z_bin)] = d_entry
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with open(args.output, "w") as f:
@@ -645,6 +733,9 @@ def main() -> None:
         with open(args.diagnostics_json, "w") as f:
             json.dump(diag_doc, f, indent=1)
         print(f"Wrote diagnostics JSON to {args.diagnostics_json}")
+
+    if args.export_boost_dir is not None:
+        export_boost_bundles(args.export_boost_dir, catalogs, per_bin_diag)
 
 
 if __name__ == "__main__":

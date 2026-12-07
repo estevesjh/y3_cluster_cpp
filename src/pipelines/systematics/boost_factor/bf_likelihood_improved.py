@@ -6,10 +6,14 @@ from pathlib import Path
 
 # CosmoSIS import - only needed when running within CosmoSIS
 try:
-    from cosmosis.datablock import names
+    from cosmosis.datablock import names, option_section
     HAS_COSMOSIS = True
 except ImportError:
     HAS_COSMOSIS = False
+    option_section = "boost_factor_likelihood"
+
+N_LAMBDA_COSMO = 4
+N_Z_COSMO = 3
 
 
 # =============================================================================
@@ -126,6 +130,74 @@ def load_y1_data(data_path, richness_bin, redshift_bin, n_points=8):
     return BoostFactorData(R, data_vector, covariance, richness_bin, redshift_bin)
 
 
+def load_boost_bundle(npz_path, r_units="cMpc/h", n_points=8):
+    """
+    Load a multi-bin boost-factor .npz bundle with full within-bin covariance matrices.
+
+    Expected keys: R_pMpc (12, n_r), R_cMpch (12, n_r), B_data (12, n_r), cov_B (12, n_r, n_r),
+    ordered as ij = 4 * z + l (z in 0..2, l in 0..3).
+    """
+    if r_units == "cMpc/h":
+        r_key = "R_cMpch"
+    elif r_units == "pMpc":
+        r_key = "R_pMpc"
+    else:
+        raise ValueError(f"Unsupported r_units '{r_units}'; expected 'cMpc/h' or 'pMpc'")
+
+    n_expected = N_LAMBDA_COSMO * N_Z_COSMO
+    bin_data = {}
+    with np.load(npz_path, allow_pickle=False) as d:
+        if r_key not in d.files:
+            raise KeyError(f"{npz_path} missing '{r_key}'")
+        R_all = np.asarray(d[r_key], dtype=float)
+        B_all = np.asarray(d["B_data"], dtype=float)
+        cov_all = np.asarray(d["cov_B"], dtype=float)
+
+    if R_all.shape[0] != n_expected or B_all.shape[0] != n_expected or cov_all.shape[0] != n_expected:
+        raise ValueError(
+            f"{npz_path}: expected first dimension {n_expected}, got "
+            f"R={R_all.shape}, B={B_all.shape}, cov={cov_all.shape}"
+        )
+
+    for z in range(N_Z_COSMO):
+        for l in range(N_LAMBDA_COSMO):
+            ij = z * N_LAMBDA_COSMO + l
+            R = R_all[ij, :n_points]
+            B = B_all[ij, :n_points]
+            cov = 0.5 * (cov_all[ij, :n_points, :n_points] + cov_all[ij, :n_points, :n_points].T)
+            eigs = np.linalg.eigvalsh(cov)
+            if eigs.min() <= 0.0:
+                raise ValueError(
+                    f"{npz_path}: non-positive-definite covariance for bin l{l}_z{z} "
+                    f"(min_eig={eigs.min():.3e})"
+                )
+            bin_data[(l, z)] = BoostFactorData(R, B, cov, l, z)
+    return bin_data
+
+
+def evaluate_boost_vector_on_radii(block, R_bins, param_section="boost_factor_params"):
+    """
+    Evaluate B(R; rs, b0) on data radii R_bins of shape (12, n_r) ordered ij = 4 * z + l.
+    Returns flattened (12 * n_r,) float64 array matching data_Shear layout.
+    """
+    R_arr = np.asarray(R_bins, dtype=float)
+    n_expected = N_LAMBDA_COSMO * N_Z_COSMO
+    if R_arr.ndim != 2 or R_arr.shape[0] != n_expected:
+        raise ValueError(
+            f"evaluate_boost_vector_on_radii: expected R_bins shape ({n_expected}, n_r), "
+            f"got {R_arr.shape}"
+        )
+    out = np.empty((n_expected, R_arr.shape[1]), dtype=float)
+    for z in range(N_Z_COSMO):
+        for l in range(N_LAMBDA_COSMO):
+            ij = z * N_LAMBDA_COSMO + l
+            suffix = f"l{l}_z{z}"
+            logrs = float(block[param_section, f"logrs_{suffix}"])
+            logb0 = float(block[param_section, f"logb0_{suffix}"])
+            out[ij] = boost_factor_model(R_arr[ij], 10.0**logrs, 10.0**logb0)
+    return out.ravel()
+
+
 def discover_y1_bins(data_path):
     """
     Automatically discover available Y1 bins in the data directory.
@@ -165,18 +237,55 @@ def discover_y1_bins(data_path):
 
 def setup(options):
     """
-    CosmoSIS setup function - loads Y1 data and prepares configuration.
+    CosmoSIS setup function - loads boost factor data + full covariances.
 
     Options (from .ini file):
-    - data_path: Path to Y1 data directory
-    - richness_bins: Comma-separated list or 'all'
-    - redshift_bins: Comma-separated list or 'all'
+    - boost_data_file: Path to boost_data_<catalog>.npz bundle (preferred; contains full 8x8 cov)
+    - data_path: Legacy path to Y1 boost_factor .dat/_cov.dat directory
+    - r_units: 'cMpc/h' (default for boost_data_file) or 'pMpc' (default for data_path)
+    - param_section: DataBlock section holding logrs_l*_z*, logb0_l*_z* (default: boost_factor_params)
+    - richness_offset: Integer offset added to cosmology l index when reading legacy data_path (default: 0)
+    - richness_bins: Comma-separated list or 'all' (legacy data_path mode)
+    - redshift_bins: Comma-separated list or 'all' (legacy data_path mode)
     - n_radial_points: Number of radial points to use (default: 8)
     """
-    section = "boost_factor_likelihood"
+    if options.has_value(option_section, "boost_data_file") or options.has_value(option_section, "data_path"):
+        section = option_section
+    else:
+        section = "boost_factor_likelihood"
+
+    n_radial_points = options.get_int(section, "n_radial_points", default=8)
+    param_section = options.get_string(section, "param_section", default="boost_factor_params")
+
+    if options.has_value(section, "boost_data_file"):
+        boost_file = options.get_string(section, "boost_data_file")
+        r_units = options.get_string(section, "r_units", default="cMpc/h")
+        bin_data = load_boost_bundle(boost_file, r_units=r_units, n_points=n_radial_points)
+        richness_bins_str = options.get_string(section, "richness_bins", default="all")
+        redshift_bins_str = options.get_string(section, "redshift_bins", default="all")
+        if richness_bins_str != "all":
+            keep_l = set(int(x.strip()) for x in richness_bins_str.split(","))
+            bin_data = {k: v for k, v in bin_data.items() if k[0] in keep_l}
+        if redshift_bins_str != "all":
+            keep_z = set(int(x.strip()) for x in redshift_bins_str.split(","))
+            bin_data = {k: v for k, v in bin_data.items() if k[1] in keep_z}
+        config = {
+            "bin_data": bin_data,
+            "bins": list(bin_data.keys()),
+            "param_section": param_section,
+            "r_units": r_units,
+        }
+        print(f"[boost_factor_likelihood] Loaded {len(bin_data)} bins from {boost_file} (r_units={r_units})")
+        return config
 
     data_path = options.get_string(section, "data_path")
-    n_radial_points = options.get_int(section, "n_radial_points", default=8)
+    r_units = options.get_string(section, "r_units", default="pMpc")
+    if r_units != "pMpc":
+        raise ValueError(
+            "boost_factor_likelihood: legacy data_path mode only supports r_units='pMpc'; "
+            "use boost_data_file for cMpc/h."
+        )
+    richness_offset = options.get_int(section, "richness_offset", default=0)
 
     # Determine which bins to use
     richness_bins_str = options.get_string(section, "richness_bins", default="all")
@@ -201,7 +310,8 @@ def setup(options):
     for l in richness_bins:
         for z in redshift_bins:
             try:
-                data = load_y1_data(data_path, l, z, n_radial_points)
+                data = load_y1_data(data_path, l + richness_offset, z, n_radial_points)
+                data.richness_bin = l
                 bin_data[(l, z)] = data
                 print(f"Loaded data for bin l={l}, z={z} ({data.n_points} points)")
             except Exception as e:
@@ -209,7 +319,9 @@ def setup(options):
 
     config = {
         'bin_data': bin_data,
-        'bins': list(bin_data.keys())
+        'bins': list(bin_data.keys()),
+        'param_section': param_section,
+        'r_units': r_units,
     }
 
     print(f"Successfully loaded {len(bin_data)} bins")
@@ -222,6 +334,7 @@ def execute(block, config):
     CosmoSIS execute function - computes likelihood for all bins.
     """
     bin_data = config['bin_data']
+    param_section = config.get('param_section', 'boost_factor_params')
 
     total_log_L = 0.0
 
@@ -229,23 +342,23 @@ def execute(block, config):
         # Read parameters for this bin from datablock
         param_suffix = f"l{l}_z{z}"
 
-        try:
-            logrs = block["boost_factor_params", f"logrs_{param_suffix}"]
-            logb0 = block["boost_factor_params", f"logb0_{param_suffix}"]
-        except Exception:
+        if block.has_value(param_section, f"logrs_{param_suffix}"):
+            logrs = float(block[param_section, f"logrs_{param_suffix}"])
+            logb0 = float(block[param_section, f"logb0_{param_suffix}"])
+        else:
             # Fallback to old naming convention
-            logrs = block["Boost_Factor_Model_Values", f"logrs_{l}{z}"]
-            logb0 = block["Boost_Factor_Model_Values", f"logb0_{l}{z}"]
+            logrs = float(block["Boost_Factor_Model_Values", f"logrs_{l}{z}"])
+            logb0 = float(block["Boost_Factor_Model_Values", f"logb0_{l}{z}"])
 
-        rs = 10**logrs
-        b0 = 10**logb0
+        rs = 10.0**logrs
+        b0 = 10.0**logb0
 
         # Compute model prediction (boost factor B)
         B_model = boost_factor_model(data.R, rs, b0)
 
-        # Y1 data is already in B units - compare directly
+        # Data is already in B units - compare directly using full covariance
         diff = B_model - data.data_vector
-        chisq = np.dot(diff, np.dot(data.inv_cov, diff))
+        chisq = float(diff @ (data.inv_cov @ diff))
 
         log_L = -0.5 * chisq
         total_log_L += log_L
@@ -255,8 +368,12 @@ def execute(block, config):
         block["boost_factor_diagnostics", f"logL_{param_suffix}"] = log_L
 
     # Store total likelihood
-    block["likelihoods", "boost_factor_likelihood_like"] = total_log_L
+    block["likelihoods", "boost_factor_likelihood_like"] = float(total_log_L)
 
+    return 0
+
+
+def cleanup(config):
     return 0
 
 
