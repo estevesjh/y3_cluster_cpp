@@ -1024,26 +1024,41 @@ class SelZFactored:
             zt_hi=zt_hi, excl=self.excl, one_plus_z=self.one_plus_z,
             step_width=step_width)
 
-    def __call__(self, b, lnM, z):
+    def __call__(self, b, lnM, z, interp=None):
         lnM_b, z_b = np.broadcast_arrays(np.asarray(lnM, dtype=float),
                                          np.asarray(z, dtype=float))
         inside = ((lnM_b >= self.lnm[0]) & (lnM_b <= self.lnm[-1])
                   & (z_b >= self.z[0]) & (z_b <= self.z[-1]))
         q = np.stack([np.clip(z_b, self.z[0], self.z[-1]),
                       np.clip(lnM_b, self.lnm[0], self.lnm[-1])], axis=-1)
-        out = self._interps[b](q) * self.s_j(b, z_b)
+        interp = self._interps[b] if interp is None else interp
+        out = interp(q) * self.s_j(b, z_b)
         return np.where(inside, out, 0.0)
 
     def tabulate(self, b, lnm_nodes, z_nodes):
         """S_ij on (lnm_nodes x z_nodes), shape (n_lnm, n_z): SelZRule::
         tabulate -- tensor natural spline of S_rich (lnM pass, then z
         pass) x exact S_j, or pointwise bilinear when spline=False."""
+        return self.tabulate_rich(b, lnm_nodes, z_nodes, self._rich)
+
+    def tabulate_rich(self, b, lnm_nodes, z_nodes, table):
+        """The same for another richness-factor table on the sel_function
+        grid, layout (n_bins, n_z, n_lnm): table x exact S_j x seam
+        (SelZRule::tabulate_rich). Used for b_lambda/b_lambda_rich_stack."""
         lnm_nodes = np.asarray(lnm_nodes, dtype=float)
         z_nodes = np.asarray(z_nodes, dtype=float)
+        if table is not self._rich:
+            table = np.asarray(table, dtype=float).reshape(
+                -1, self.z.size, self.lnm.size)
+            if table.shape[0] != self.n_bins:
+                raise ValueError("tabulate_rich: table must be (n_bins, n_z, "
+                                 "n_lnm) on the sel_function grid")
         if not self.spline:
-            return self(b, lnm_nodes[:, None], z_nodes[None, :])
+            interp = (None if table is self._rich else RegularGridInterpolator(
+                (self.z, self.lnm), table[b], method="linear"))
+            return self(b, lnm_nodes[:, None], z_nodes[None, :], interp)
         sm, sz = NaturalSplineGrid(self.lnm), NaturalSplineGrid(self.z)
-        plane = self._rich[b]                              # (n_zt, n_mt)
+        plane = table[b]                                   # (n_zt, n_mt)
         T = sm.eval(plane, sm.moments(plane), lnm_nodes)   # (n_zt, nk)
         col = T.T                                          # (nk, n_zt)
         out = sz.eval(col, sz.moments(col), z_nodes)       # (nk, nq)

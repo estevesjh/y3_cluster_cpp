@@ -50,6 +50,7 @@ from scipy.stats import norm
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src" / "pipelines"))
 sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from systematics.selection_richness.python import sel_kernels  # noqa: E402
 
@@ -464,6 +465,13 @@ class _FakeOptions:
     def get_bool(self, section, name):
         return bool(self._v[name])
 
+    def get_string(self, section, name, default=None):
+        if name not in self._v:
+            if default is None:
+                raise KeyError(name)
+            return default
+        return str(self._v[name])
+
 
 class TestTrueRedshiftSeamExcision(unittest.TestCase):
     """The optional true-z exclusion (issue #8): mocks drop every halo
@@ -523,6 +531,411 @@ class TestTrueRedshiftSeamExcision(unittest.TestCase):
             cfg['seam_weight'],
             sf._seam_weight(cfg['z_grid'], 0.33, 0.37))
         self.assertTrue(np.any(cfg['seam_weight'] < 1.0))
+
+
+class _MemoryBlock:
+    """Minimal live-DataBlock stand-in for sel_function.execute()."""
+
+    def __init__(self, values=None):
+        self.values = dict(values or {})
+
+    def __getitem__(self, key):
+        return self.values[key]
+
+    def __setitem__(self, key, value):
+        self.values[key] = value
+
+    def has_value(self, section, name):
+        return (section, name) in self.values
+
+
+def independent_gauss_model(lam_cut, ltr, A, alpha, B, beta, C, gamma, w, d,
+                            r):
+    """S(>= lam_cut | ltr) written out step by step from Section 9.2 of
+    the 2026-12-10 binomial-likelihood note, with scipy.stats.norm --
+    never via sel_function's own gaussModel helpers."""
+    f_miss = min(A * (ltr / 20.0) ** (-alpha), 0.98)              # step 1
+    lam_c = B * lam_cut * (lam_cut / 20.0) ** beta                # step 2
+    sigma_c = C * (lam_cut / 20.0) ** (-gamma)
+    mu_cl = 2.0 * lam_cut / (lam_cut + lam_c)                     # step 3
+    sig_cl = sigma_c * mu_cl * (2.0 - mu_cl) / 2.0
+    mu_cont = mu_cl + d
+    sig_cont = r * sig_cl
+    u_cut = 2.0 * lam_cut / (lam_cut + ltr)                       # step 4
+    return (1.0 - f_miss) * (                                     # step 5
+        w * norm.cdf((mu_cl - u_cut) / sig_cl)
+        + (1.0 - w) * norm.cdf((mu_cont - u_cut) / sig_cont))
+
+
+# The fitted gaussModel numbers per true-redshift bin (0.20-0.35, 0.35-0.50,
+# 0.50-0.65): Section 9.1 of the note. sel_function holds no copy of them;
+# it reads ``sel_gauss_params/<name>_z<k>`` from the datablock, and so does
+# this test, from the values file.
+from _values_file import read_values  # noqa: E402
+
+_VALUES = read_values()
+GAUSS_Z_EDGES = np.array([0.20, 0.35, 0.50, 0.65])
+GAUSS_TABLE = {name: tuple(_VALUES['sel_gauss_params', f'{name}_z{k}']
+                           for k in range(GAUSS_Z_EDGES.size - 1))
+               for name in sf.GAUSS_MODEL_NAMES}
+
+
+class TestGaussModelSelection(unittest.TestCase):
+    """``selection_model = gaussModel``: the two-Gaussian threshold
+    selection function S(>= lam_cut | ltr, z). Pinned to the worked
+    example of the note (its Section 9.3) and to an independent
+    step-by-step re-derivation."""
+
+    # Rounded numbers of the bin 0.35 <= z < 0.50, as in the worked example.
+    ROUNDED = dict(A=0.068, alpha=0.44, B=0.955, beta=0.022, C=0.178,
+                   gamma=0.34, w=0.62, d=0.072, r=2.09)
+    # (ltr, lam_cut) -> every row of the worked-example table.
+    WORKED = {
+        (20.0, 20.0): dict(f_miss=0.0680, lam_c=19.100, mu_cl=1.0230,
+                           sig_cl=0.0890, mu_cont=1.0950, sig_cont=0.1859,
+                           S=0.5942),
+        (30.0, 20.0): dict(f_miss=0.0569, lam_c=19.100, mu_cl=1.0230,
+                           sig_cl=0.0890, mu_cont=1.0950, sig_cont=0.1859,
+                           S=0.9194),
+        (12.0, 20.0): dict(f_miss=0.0851, lam_c=19.100, mu_cl=1.0230,
+                           sig_cl=0.0890, mu_cont=1.0950, sig_cont=0.1859,
+                           S=0.0733),
+        (60.0, 45.0): dict(f_miss=0.0419, lam_c=43.749, mu_cl=1.0141,
+                           sig_cl=0.0675, mu_cont=1.0861, sig_cont=0.1412,
+                           S=0.9330),
+    }
+
+    def _table(self, zbin, table=GAUSS_TABLE):
+        return {name: table[name][zbin] for name in sf.GAUSS_MODEL_NAMES}
+
+    def test_worked_example_is_reproduced_to_the_digits_shown(self):
+        p = self.ROUNDED
+        for (ltr, lam_cut), row in self.WORKED.items():
+            with self.subTest(ltr=ltr, lam_cut=lam_cut):
+                self.assertAlmostEqual(
+                    float(sf._gauss_model_f_miss(ltr, p['A'], p['alpha'])),
+                    row['f_miss'], delta=5.1e-5)
+                mu_cl, sig_cl, mu_cont, sig_cont = sf._gauss_model_components(
+                    lam_cut, p['B'], p['beta'], p['C'], p['gamma'],
+                    p['d'], p['r'])
+                # lam_c is not returned; invert mu_cl = 2 cut/(cut + lam_c).
+                self.assertAlmostEqual(lam_cut * (2.0 / mu_cl - 1.0),
+                                       row['lam_c'], delta=5.1e-4)
+                self.assertAlmostEqual(mu_cl, row['mu_cl'], delta=5.1e-5)
+                self.assertAlmostEqual(sig_cl, row['sig_cl'], delta=5.1e-5)
+                self.assertAlmostEqual(mu_cont, row['mu_cont'], delta=5.1e-5)
+                self.assertAlmostEqual(sig_cont, row['sig_cont'],
+                                       delta=5.1e-5)
+                self.assertAlmostEqual(
+                    float(sf._gauss_model_selection(lam_cut, ltr, **p)),
+                    row['S'], delta=5.1e-5)
+
+    def test_worked_richness_bin_is_the_edge_difference(self):
+        p = self.ROUNDED
+        self.assertAlmostEqual(
+            float(sf._gauss_model_selection(30.0, 20.0, **p)), 0.0940,
+            delta=5.1e-5)
+        self.assertAlmostEqual(
+            float(sf._gauss_model_bin(20.0, 30.0, 20.0, **p)), 0.5002,
+            delta=1.0e-4)
+
+    def test_matches_independent_rederivation_on_the_fitted_table(self):
+        rng = np.random.default_rng(20261210)
+        for zbin in range(3):
+            p = self._table(zbin)
+            for ltr, lam_cut in zip(rng.uniform(3.0, 260.0, 40),
+                                    rng.uniform(5.0, 200.0, 40)):
+                self.assertAlmostEqual(
+                    float(sf._gauss_model_selection(lam_cut, ltr, **p)),
+                    independent_gauss_model(lam_cut, ltr, **p), places=13)
+
+    def test_missed_fraction_is_capped_and_survives_zero_richness(self):
+        p = self._table(0)
+        f_miss = sf._gauss_model_f_miss(
+            np.array([0.0, 1e-12, 1e-3, 20.0]), p['A'], p['alpha'])
+        np.testing.assert_allclose(f_miss[:2], 0.98, rtol=0, atol=1e-15)
+        self.assertAlmostEqual(float(f_miss[3]), p['A'], places=15)
+        self.assertTrue(np.all(np.isfinite(f_miss)) and np.all(f_miss <= 0.98))
+        # At ltr -> 0, u_cut -> 2: only the far tail of the wide cont
+        # component is left, times the 2% of haloes that are not missed.
+        S = sf._gauss_model_selection(20.0, np.array([0.0, 1e-12]), **p)
+        self.assertTrue(np.all(np.isfinite(S)) and np.all(S >= 0.0))
+        self.assertTrue(np.all(S < 1e-6))
+
+    def test_limits_plateau_and_monotonicity(self):
+        for zbin in range(3):
+            p = self._table(zbin)
+            ltr = np.geomspace(3.0, 2000.0, 400)
+            for lam_cut in (20.0, 30.0, 45.0, 60.0):
+                S = sf._gauss_model_selection(lam_cut, ltr, **p)
+                self.assertTrue(np.all((S >= 0.0) & (S <= 1.0)))
+                # Rises with intrinsic richness, to the plateau 1 - f_miss
+                # (the cont component is ~4.5 sigma from u = 0, so the
+                # plateau is reached to a few 1e-6).
+                self.assertTrue(np.all(np.diff(S) > -1e-15))
+                self.assertAlmostEqual(
+                    float(S[-1]),
+                    1.0 - p['A'] * (ltr[-1] / 20.0) ** (-p['alpha']),
+                    places=5)
+
+    def test_bin_kernel_negativity_on_the_plateau_is_characterized(self):
+        """Eq. (15) is not exactly monotonic in the threshold. Far up the
+        plateau (ltr of 5 or more times the threshold) the cont component
+        of the LOWER threshold is wider in u, so it sits a few 1e-6 further
+        from its plateau and S(>= lam_min) - S(>= lam_max) dips below
+        zero. The module evaluates the difference as written; this pins
+        the size of the dip and that it stays out of the rise."""
+        ltr = np.geomspace(3.0, 2000.0, 400)
+        worst = 0.0
+        for zbin in range(3):
+            p = self._table(zbin)
+            for lo, hi in ((20.0, 30.0), (30.0, 45.0), (45.0, 60.0),
+                           (60.0, 200.0)):
+                kernel = sf._gauss_model_bin(lo, hi, ltr, **p)
+                worst = min(worst, float(kernel.min()))
+                self.assertTrue(np.all(kernel[ltr < 4.0 * lo] >= 0.0))
+        self.assertLess(worst, 0.0)
+        self.assertGreater(worst, -5.0e-6)
+
+    def test_redshift_bin_lookup(self):
+        z = np.array([0.05, 0.1999, 0.20, 0.3499, 0.35, 0.4999, 0.50,
+                      0.6499, 0.65, 0.80])
+        np.testing.assert_array_equal(
+            sf._gauss_model_z_index(z, GAUSS_Z_EDGES),
+            [0, 0, 0, 0, 1, 1, 2, 2, 2, 2])
+
+    def test_redshift_cell_weights_integrate_the_step_exactly(self):
+        """A node whose cell straddles a redshift-bin edge is shared
+        between the two bins by cell fraction, so the midpoint sum of the
+        weights over the grid is the exact width of each bin -- the
+        property that keeps true-z integrals from misplacing the jump."""
+        z = np.linspace(0.05, 0.80, 128)
+        dz = z[1] - z[0]
+        w = sf._gauss_model_z_weights(z, GAUSS_Z_EDGES)
+        self.assertEqual(w.shape, (128, 3))
+        np.testing.assert_allclose(w.sum(axis=1), 1.0, rtol=0, atol=1e-14)
+        lo, hi = z[0] - 0.5 * dz, z[-1] + 0.5 * dz
+        np.testing.assert_allclose(
+            w.sum(axis=0) * dz, [0.35 - lo, 0.50 - 0.35, hi - 0.50],
+            rtol=0, atol=1e-13)
+        # Exactly one node per interior edge is shared; all others belong
+        # to the bin of ``_gauss_model_z_index``.
+        mixed = np.count_nonzero((w > 1e-12) & (w < 1.0 - 1e-12), axis=1) > 0
+        self.assertEqual(int(mixed.sum()), 2)
+        index = sf._gauss_model_z_index(z, GAUSS_Z_EDGES)
+        np.testing.assert_array_equal(np.argmax(w[~mixed], axis=1),
+                                      index[~mixed])
+        # A single node has no cell: it takes its own bin.
+        np.testing.assert_array_equal(
+            sf._gauss_model_z_weights(
+                np.array([0.42]), GAUSS_Z_EDGES),
+            [[0.0, 1.0, 0.0]])
+
+    def test_fused_table_kernel_matches_the_direct_formula(self):
+        """execute() reads the square bracket of Eq. (15) from a
+        setup-time table in u_cut. On the production node layout it must
+        agree with the direct two-CDF evaluation, including at ltr = 0
+        (u_cut = 2, the end of the table) and deep on the plateau."""
+        edges = np.array([20.0, 30.0, 45.0, 60.0, 200.0])
+        z = np.linspace(0.05, 0.80, 16)
+        rng = np.random.default_rng(15)
+        ltr = np.exp(rng.uniform(np.log(1e-3), np.log(5e3), (40, z.size, 32)))
+        ltr[0, :, 0] = 0.0
+        model = {name: np.asarray(GAUSS_TABLE[name], dtype=float)
+                 for name in sf.GAUSS_MODEL_NAMES}
+        weights = sf._gauss_model_z_weights(z, GAUSS_Z_EDGES)
+        cdfs = sf._gauss_model_cdf_stacked(
+            ltr, weights, sf._gauss_model_prepare(model, edges))
+        self.assertEqual(len(cdfs), edges.size)
+
+        worst = 0.0
+        for cdf, edge in zip(cdfs, edges):
+            expected = np.zeros(ltr.shape)
+            for zbin in range(3):
+                expected += (weights[:, zbin][None, :, None]
+                             * sf._gauss_model_selection(
+                                 edge, ltr, **self._table(zbin)))
+            worst = max(worst, float(np.abs((1.0 - cdf) - expected).max()))
+        self.assertLess(worst, 1.0e-10)
+
+    # -- setup()/execute() ---------------------------------------------------
+
+    def _options(self, extra):
+        base = dict(
+            lam_min=np.tile([20.0, 30.0, 45.0, 60.0], 3),
+            lam_max=np.tile([30.0, 45.0, 60.0, 200.0], 3),
+            zob_min=np.repeat([0.20, 0.35, 0.50], 4),
+            zob_max=np.repeat([0.35, 0.50, 0.65], 4),
+            sigma_z=np.full(12, 0.01),
+            zt_low=0.05, zt_high=0.80, lnm_low=np.log(1e13),
+            lnm_high=np.log(9e15), n_lnm=24, n_z=16, n_z_shared=31,
+            L_z=6.0, L_lam=6.0, N_q=32,
+        )
+        base.update(extra)
+        return _FakeOptions(base)
+
+    # A richness-mass relation that reaches lambda ~ 65 at 1.5e15 Msun/h,
+    # so the tables are exercised through the rise and on the plateau.
+    RICH_MOR = dict(log10_Mmin=12.3, log10_M1=13.4, alpha=1.0, epsilon=0.0,
+                    sigma_lambda=0.25, z_pivot=0.45)
+
+    def _block(self, table=GAUSS_TABLE):
+        block = _MemoryBlock()
+        for name, value in self.RICH_MOR.items():
+            block['cluster_mor', name] = value
+        for name, values in table.items():
+            for zbin, value in enumerate(values):
+                block['sel_gauss_params', f'{name}_z{zbin}'] = value
+        return block
+
+    def test_setup_default_is_emg(self):
+        cfg = sf.setup(self._options({}))
+        self.assertEqual(cfg['selection_model'], 'emg')
+        self.assertNotIn('gauss_z_edges', cfg)
+
+    def test_setup_takes_the_redshift_bins_of_the_wall(self):
+        cfg = sf.setup(self._options({'selection_model': 'gaussModel'}))
+        self.assertEqual(cfg['selection_model'], 'gaussModel')
+        np.testing.assert_array_equal(cfg['gauss_z_edges'], GAUSS_Z_EDGES)
+        np.testing.assert_array_equal(
+            cfg['gauss_z_weights'],
+            sf._gauss_model_z_weights(cfg['z_grid'], GAUSS_Z_EDGES))
+
+        cfg = sf.setup(self._options({'selection_model': 'gaussModel',
+                                      'gauss_z_edges': [0.20, 0.425, 0.65]}))
+        np.testing.assert_array_equal(cfg['gauss_z_edges'],
+                                      [0.20, 0.425, 0.65])
+        self.assertEqual(cfg['gauss_z_weights'].shape[1], 2)
+
+    def test_setup_rejects_bad_options(self):
+        with self.assertRaises(ValueError):
+            sf.setup(self._options({'selection_model': 'gauss'}))
+        with self.assertRaises(ValueError):
+            sf.setup(self._options({'selection_model': 'gaussModel',
+                                    'gauss_z_edges': [0.20, 0.50, 0.35]}))
+
+    def test_numbers_must_be_in_the_datablock(self):
+        """sel_function carries no default numbers: without the
+        sel_gauss_params section the sample fails with a message naming
+        the missing keys."""
+        cfg = sf.setup(self._options({'selection_model': 'gaussModel'}))
+        block = self._block()
+        del block.values['sel_gauss_params', 'gamma_z2']
+        with self.assertRaisesRegex(ValueError, 'sel_gauss_params/gamma_z0'):
+            sf.execute(block, cfg)
+
+    def test_numbers_changed_in_the_datablock_take_effect(self):
+        """The host-fraction table is cached between samples; a change of
+        any number in the datablock must rebuild it."""
+        cfg = sf.setup(self._options({'selection_model': 'gaussModel'}))
+        block = self._block()
+        sf.execute(block, cfg)
+        first = block['sel_function', 'S_rich_stack'].copy()
+        sf.execute(block, cfg)
+        np.testing.assert_array_equal(
+            block['sel_function', 'S_rich_stack'], first)
+
+        changed = {name: list(values) for name, values in GAUSS_TABLE.items()}
+        changed['B'][1] = 1.05          # later rise in the middle z bin
+        changed['A'][2] = 0.30          # more missed haloes in the last
+        block = self._block(changed)
+        sf.execute(block, cfg)
+        second = block['sel_function', 'S_rich_stack']
+        z = block['sel_function', 'z']
+        lnM = block['sel_function', 'lnM']
+        self.assertGreater(float(np.abs(second - first).max()), 0.05)
+        # Bin 0 of the wall, deep inside the first redshift bin: untouched.
+        zi = int(np.argmin(np.abs(z - 0.25)))
+        np.testing.assert_array_equal(second[0, zi], first[0, zi])
+        # Deep inside the last redshift bin the plateau drops by the new A.
+        zi = int(np.argmin(np.abs(z - 0.60)))
+        k = int(np.argmin(np.abs(lnM - np.log(1.5e15))))
+        ratio = second[8:12, zi, k].sum() / first[8:12, zi, k].sum()
+        self.assertTrue(0.70 < ratio < 0.85)
+
+    def test_execute_matches_independent_contraction(self):
+        """S_rich_stack must be the P_HOD-weighted integral of the
+        independent S(>= lam_min) - S(>= lam_max), with the numbers of
+        the node's own true-redshift bin (the cell-fraction mean of two
+        bins where the node's cell straddles an edge); S_stack adds the
+        photo-z kernel."""
+        cfg = sf.setup(self._options({'selection_model': 'gaussModel'}))
+        block = self._block()
+        self.assertEqual(sf.execute(block, cfg), 0)
+        self.assertEqual(block['sel_function', 'selection_model'],
+                         'gaussModel')
+        lnM = block['sel_function', 'lnM']
+        z = block['sel_function', 'z']
+        S_rich = block['sel_function', 'S_rich_stack']
+        S_stack = block['sel_function', 'S_stack']
+        self.assertEqual(S_rich.shape, (12, z.size, lnM.size))
+
+        lam_k, W_k, P_Mz, degenerate = sf._compute_lam_nodes_and_P_HOD(
+            lnM, z, self.RICH_MOR, cfg['gl_t'], cfg['gl_w'], cfg['L_lam'])
+        # Redshift bins, the outer two extended to all redshifts, and the
+        # fraction of the node's cell [z - dz/2, z + dz/2] in each.
+        dz = z[1] - z[0]
+        zbins = [(-np.inf, 0.35), (0.35, 0.50), (0.50, np.inf)]
+        n_checked = 0
+        n_mixed = 0
+        for zi in range(0, z.size, 3):
+            fraction = [max(0.0, min(z[zi] + 0.5 * dz, hi)
+                            - max(z[zi] - 0.5 * dz, lo)) / dz
+                        for lo, hi in zbins]
+            self.assertAlmostEqual(sum(fraction), 1.0, places=12)
+            n_mixed += max(fraction) < 1.0 - 1e-9
+            for k in range(2, lnM.size, 5):
+                if degenerate[k, zi]:
+                    continue
+                for b in range(12):
+                    lo, hi = cfg['lam_min'][b], cfg['lam_max'][b]
+                    kernel = np.array([
+                        sum(f * (independent_gauss_model(
+                                     lo, ltr, **self._table(zbin))
+                                 - independent_gauss_model(
+                                     hi, ltr, **self._table(zbin)))
+                            for zbin, f in enumerate(fraction) if f > 0.0)
+                        for ltr in lam_k[k, zi]])
+                    expected = float(np.sum(W_k[k, zi] * P_Mz[k, zi]
+                                            * kernel))
+                    self.assertAlmostEqual(S_rich[b, zi, k], expected,
+                                           delta=2e-10)
+                    S_j = (norm.cdf((cfg['zob_max'][b] - z[zi]) / 0.01)
+                           - norm.cdf((cfg['zob_min'][b] - z[zi]) / 0.01))
+                    self.assertAlmostEqual(S_stack[b, zi, k], expected * S_j,
+                                           delta=2e-10)
+                    n_checked += 1
+        self.assertGreater(n_checked, 400)
+        # Both interior bin edges (0.35 and 0.50) were among the nodes.
+        self.assertEqual(n_mixed, 2)
+        self.assertGreater(float(S_rich.max()), 0.3)
+
+    def test_richness_bins_partition_the_selected_haloes(self):
+        """Summed over the four richness bins of one redshift bin, the
+        table is the integral of S(>= 20) - S(>= 200), which for a
+        massive halo approaches the plateau 1 - f_miss."""
+        cfg = sf.setup(self._options({'selection_model': 'gaussModel'}))
+        block = self._block()
+        sf.execute(block, cfg)
+        S_rich = block['sel_function', 'S_rich_stack']
+        total = S_rich[0:4].sum(axis=0)
+        # The plateau dip of the bin kernel is the only negative part.
+        self.assertTrue(np.all(S_rich >= -5.0e-6))
+        self.assertTrue(np.all(total <= 1.0 + 1e-12))
+        lnM = block['sel_function', 'lnM']
+        k = int(np.argmin(np.abs(lnM - np.log(1.5e15))))
+        zi = int(np.argmin(np.abs(block['sel_function', 'z'] - 0.275)))
+        self.assertGreater(total[zi, k], 0.90)
+
+    def test_explicit_emg_is_the_default_path(self):
+        out = []
+        for extra in ({}, {'selection_model': 'emg'}):
+            cfg = sf.setup(self._options(extra))
+            block = self._block()
+            sf.execute(block, cfg)
+            self.assertEqual(block['sel_function', 'selection_model'], 'emg')
+            out.append(block['sel_function', 'S_stack'])
+        np.testing.assert_array_equal(out[0], out[1])
 
 
 if __name__ == "__main__":

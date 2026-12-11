@@ -543,6 +543,12 @@ public:
     double const* weights;           // W: index (b * n_lnm + k) * n_z + q
     std::vector<double> const* z;    // z nodes (Bsel)
     BselModels const* bsel;          // nullptr without Bsel
+    // Optional second weight, same layout, of the profile WITHOUT Bsel:
+    //   O_mis = sum W DSigma_mis[B Sigma] + sum W_raw DSigma_mis[Sigma].
+    // Used when the Bsel amplitude depends on (lnM, z) (b_lambda table):
+    // W carries the amplitude and the kernel B is the unit-amplitude
+    // factor. gauss_legendre only.
+    double const* weights_raw = nullptr;
   };
 
   Miscentering(Options options, std::vector<double> wall_radii,
@@ -574,10 +580,15 @@ public:
     if (r_hi > profile.r_max)
       throw std::runtime_error(
         "Miscentering: the profile must reach 2 max(r_perp) + x_max sigma_max");
-    if (opt_.method == Method::cuhre)
+    if (opt_.method == Method::cuhre) {
+      if (stack.weights_raw)
+        throw std::invalid_argument(
+          "Miscentering: a table-amplitude Bsel (weights_raw) is not "
+          "supported for mis_method = cuhre");
       set_sample_cuhre();
-    else
+    } else {
       set_sample_gauss_legendre(r_hi);
+    }
   }
 
   // O_mis(b, R): the stacked miscentred profile.
@@ -673,7 +684,7 @@ private:
     auto const B = bsel_table(n_row, row_radius);
 
     g_.assign(stack_.n_bins * n_row, 0.0);
-    std::vector<double> sigma(n_kq), gq(n_z);
+    std::vector<double> sigma(n_kq), gq(n_z), gq_raw(n_z, 0.0);
     for (std::size_t m = 0; m != n_row; ++m) {
       if (m == grid.size())
         sigma = profile_.core;
@@ -685,10 +696,17 @@ private:
         for (std::size_t k = 0; k != n_lnm; ++k)
           for (std::size_t q = 0; q != n_z; ++q)
             gq[q] += w[k * n_z + q] * sigma[k * n_z + q];
+        if (stack_.weights_raw) {
+          double const* w_raw = stack_.weights_raw + b * n_kq;
+          std::fill(gq_raw.begin(), gq_raw.end(), 0.0);
+          for (std::size_t k = 0; k != n_lnm; ++k)
+            for (std::size_t q = 0; q != n_z; ++q)
+              gq_raw[q] += w_raw[k * n_z + q] * sigma[k * n_z + q];
+        }
         double const* Bm = B.empty() ? nullptr : &B[bsel_key(b)][m * n_z];
         double sum = 0.0;
         for (std::size_t q = 0; q != n_z; ++q)
-          sum += gq[q] * (Bm ? Bm[q] : 1.0);
+          sum += gq[q] * (Bm ? Bm[q] : 1.0) + gq_raw[q];
         g_[b * n_row + m] = sum;
       }
     }

@@ -11,6 +11,15 @@
 // Sunayama et al. (2023), arXiv:2309.13025, Eq. (28):
 //   Pi(R) = Pi0 R/R0 for R <= R0, and
 //   Pi(R) = Pi0 + c log(R/R0) for R > R0; B_sel(R) = 1 + Pi(R).
+// uBsel (uBsel selection bias): a halo of intrinsic
+//   richness lambda above the threshold lambda_cut has the factor
+//   1 + A(lambda_cut, lambda, z) B_sel(R), with the radial shape
+//   B_sel(R) = f(x)/f(1), f(x) = 1 - exp[-(x/x0)^a], x = R/R0, R0 as above.
+//   The amplitude is integrated over lambda upstream into the table
+//   b_lambda(lnM, z) (module b_lambda), so the kernel here returns the
+//   unit-amplitude factor 1 + B_sel(R) and the consumer stacks
+//     sum (W - W_b) D[1] + sum W_b D[1 + B_sel],
+//   W_b being the selection weights with b_lambda in place of S.
 #ifndef Y3_CLUSTER_CPP_SELECTION_BOOST_BSEL_HH
 #define Y3_CLUSTER_CPP_SELECTION_BOOST_BSEL_HH
 
@@ -94,6 +103,52 @@ public:
 
 private:
   double A_, alpha_, beta_, gamma_;
+};
+
+class uBsel {
+public:
+  uBsel(double a, double x0) : a_(a), x0_(x0)
+  {
+    if (!std::isfinite(a_) || !std::isfinite(x0_) || !(a_ > 0.0) || !(x0_ > 0.0))
+      throw std::invalid_argument("uBsel a and x0 must be positive");
+    f1_ = -std::expm1(-std::pow(1.0 / x0_, a_));
+  }
+
+  explicit uBsel(cosmosis::DataBlock& source,
+                             std::string const& section = "boost_selection_ubsel")
+    : uBsel(source.view<double>(section, "a"),
+                        source.view<double>(section, "x0"))
+  {}
+
+  static double r0(double lob, double z) { return BselCostanzi26::r0(lob, z); }
+
+  // Radial shape B_sel(R) = f(x)/f(1): zero at the centre, one at R0.
+  double shape(double R, double lob, double z) const
+  {
+    if (!(R >= 0.0))
+      throw std::invalid_argument("uBsel requires R >= 0");
+    double const scale = r0(lob, z);
+    if (R == 0.0)
+      return 0.0;
+    return -std::expm1(-std::pow(R / scale / x0_, a_)) / f1_;
+  }
+
+  // Factor of a halo with unit amplitude, 1 + B_sel(R).
+  double operator()(double R, double lob, double z) const
+  {
+    return 1.0 + shape(R, lob, z);
+  }
+
+  double derivative(double R, double lob, double z) const
+  {
+    if (!(R > 0.0))
+      throw std::invalid_argument("uBsel derivative requires R > 0");
+    double const t = std::pow(R / r0(lob, z) / x0_, a_);
+    return a_ / R * t * std::exp(-t) / f1_;
+  }
+
+private:
+  double a_, x0_, f1_{1.0};
 };
 
 class BselSunayama23 {
@@ -215,7 +270,7 @@ private:
 
 class BselModels {
 public:
-  enum class Tag { Costanzi26, Sunayama23 };
+  enum class Tag { Costanzi26, Sunayama23, uBsel };
 
   static Tag parse_tag(std::string const& tag)
   {
@@ -223,7 +278,10 @@ public:
       return Tag::Costanzi26;
     if (tag == "Sunayama23")
       return Tag::Sunayama23;
-    throw std::invalid_argument("BselModels tag must be Costanzi26 or Sunayama23");
+    if (tag == "uBsel")
+      return Tag::uBsel;
+    throw std::invalid_argument(
+      "BselModels tag must be Costanzi26, Sunayama23 or uBsel");
   }
 
   BselModels(BselCostanzi26 model)
@@ -235,23 +293,38 @@ public:
       sunayama_(std::move(model))
   {}
 
+  BselModels(uBsel model)
+    : tag_(Tag::uBsel), costanzi_(std::nullopt),
+      sunayama_(std::nullopt), ubsel_(std::move(model))
+  {}
+
   static BselModels from_datablock(cosmosis::DataBlock& source,
                                    std::string const& tag,
                                    std::string const& section = "")
   {
-    if (parse_tag(tag) == Tag::Costanzi26)
+    Tag const parsed = parse_tag(tag);
+    if (parsed == Tag::Costanzi26)
       return BselModels(section.empty() ? BselCostanzi26(source)
                                         : BselCostanzi26(source, section));
+    if (parsed == Tag::uBsel)
+      return BselModels(section.empty() ? uBsel(source)
+                                        : uBsel(source, section));
     return BselModels(section.empty() ? BselSunayama23(source)
                                       : BselSunayama23(source, section));
   }
 
   Tag tag() const { return tag_; }
 
+  // True when the kernel is the unit-amplitude factor 1 + B_sel(R) and the
+  // amplitude is the b_lambda(lnM, z) table of the b_lambda module.
+  bool amplitude_from_table() const { return tag_ == Tag::uBsel; }
+
   double operator()(double R, int bin_index, double lob, double z) const
   {
     if (tag_ == Tag::Costanzi26)
       return costanzi_->operator()(R, lob, z);
+    if (tag_ == Tag::uBsel)
+      return (*ubsel_)(R, lob, z);
     return (*sunayama_)(R, bin_index);
   }
 
@@ -259,6 +332,8 @@ public:
   {
     if (tag_ == Tag::Costanzi26)
       return costanzi_->derivative(R, lob, z);
+    if (tag_ == Tag::uBsel)
+      return ubsel_->derivative(R, lob, z);
     return sunayama_->derivative(R, bin_index);
   }
 
@@ -272,6 +347,7 @@ private:
   Tag tag_;
   std::optional<BselCostanzi26> costanzi_;
   std::optional<BselSunayama23> sunayama_;
+  std::optional<uBsel> ubsel_;
 };
 
 // Non-local optical selection-bias operator on excess surface density:
@@ -412,6 +488,10 @@ make_shear1h2h_max_selected_profile(cosmosis::DataBlock& source,
                                     std::string const& tag,
                                     std::string const& section = "")
 {
+  if (BselModels::parse_tag(tag) == BselModels::Tag::uBsel)
+    throw std::invalid_argument(
+      "uBsel has a mass-dependent amplitude (b_lambda table); it is "
+      "not a local multiplicative profile consumer");
   if (BselModels::parse_tag(tag) == BselModels::Tag::Costanzi26) {
     return Shear1h2hMaxSelCostanzi26(
       section.empty() ? BselCostanzi26(source)

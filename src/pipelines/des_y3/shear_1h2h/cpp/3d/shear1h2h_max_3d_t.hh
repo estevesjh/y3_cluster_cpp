@@ -142,6 +142,10 @@ public:
       read_bool_opt(cfg, module_label(), "bsel", false);
     if (bsel_enabled_ && cfg.has_val(module_label(), "bsel_model"))
       bsel_model_ = cfg.view<std::string>(module_label(), "bsel_model");
+    if (bsel_enabled_ && bsel_model_ == "uBsel")
+      throw std::invalid_argument(
+        "Shear1h2hMax3D: bsel_model = uBsel (b_lambda table "
+        "amplitude) is not implemented in the 3D module");
   }
 
   static bool read_bool_opt(cosmosis::DataBlock& cfg,

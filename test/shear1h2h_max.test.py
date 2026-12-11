@@ -193,6 +193,159 @@ class TestPythonMatchesCpp(unittest.TestCase):
         np.testing.assert_allclose(self.py_pw, self.py_gl2, rtol=5e-3, atol=0)
 
 
+B_LAMBDA_PY = (REPO / "src" / "pipelines" / "systematics"
+               / "selection_richness" / "python" / "b_lambda.py")
+UBSEL_SECTIONS = ("sel_gauss_params", "boost_selection_ubsel")
+
+
+def _run_ubsel(backend, values=None, **overrides):
+    """The fast_apriori ini with selection_model = gaussModel, the b_lambda
+    table module after sel_function and bsel_model = uBsel (unless
+    overridden). The model numbers come from the paper-baseline values file
+    through the datablock; ``values`` replaces some. Returns (pipe, block)."""
+    from cosmosis.runtime.config import Inifile
+    from cosmosis.runtime.pipeline import LikelihoodPipeline
+    from _values_file import read_values
+    if backend == "python":
+        ini_name, sec = "des_y3_python0d_fast_apriori.ini", "shear1h2h_max"
+    else:
+        ini_name, sec = "des_y3_cpp0d_fast_apriori.ini", "Shear1h2hMax"
+    numbers = {key: value for key, value in read_values().items()
+               if key[0] in UBSEL_SECTIONS}
+    numbers.update(values or {})
+    cwd = os.getcwd()
+    os.chdir(REPO)
+    try:
+        ini = Inifile(str(REPO / "cosmosis-models" / ini_name))
+        ini.set("pipeline", "modules", f"{UPSTREAM} b_lambda {sec}")
+        ini.set("pipeline", "quiet", "T")
+        ini.set("sel_function", "selection_model", "gaussModel")
+        if not ini.has_section("b_lambda"):
+            ini.add_section("b_lambda")
+        ini.set("b_lambda", "file", str(B_LAMBDA_PY))
+        settings = dict(bsel="T", bsel_model="uBsel")
+        settings.update(overrides)
+        for key, value in settings.items():
+            ini.set(sec, key, str(value))
+        pipe = LikelihoodPipeline(ini, override={
+            key: repr(float(value)) for key, value in numbers.items()})
+        return pipe, pipe.run_parameters(pipe.start_vector())
+    finally:
+        os.chdir(cwd)
+
+
+def _vals(block):
+    return np.array(block["shear1h2h_max", "vals"]).reshape(12, 10)
+
+
+@unittest.skipUnless(HAS_PIPELINE, _SKIP_MSG)
+class TestUBselSelectionBias(unittest.TestCase):
+    """bsel_model = uBsel: the amplitude of the selection bias comes
+    from the table b_lambda(M, z), the radial factor Bsel(R) from the
+    lensing module,
+
+        stack = sum (W - W_b) D[1] + sum W_b D[1 + Bsel(R)],
+
+    W_b the weights built from b_lambda in place of S."""
+
+    B0 = ("boost_selection_ubsel", "b0")
+
+    @classmethod
+    def setUpClass(cls):
+        run = lambda backend, **kw: _vals(_run_ubsel(backend, **kw)[1])
+        cls.py_pw = run("python")
+        cls.cpp_pw = run("cpp")
+        cls.py_gl = run("python", profile_method="gauss_legendre")
+        cls.cpp_gl = run("cpp", profile_method="gauss_legendre")
+        cls.py_mis = run("python", miscentering="T")
+        cls.cpp_mis = run("cpp", miscentering="T")
+        cls.py_mis_gl = run("python", miscentering="T",
+                            profile_method="gauss_legendre")
+        cls.cpp_mis_gl = run("cpp", miscentering="T",
+                             profile_method="gauss_legendre")
+        cls.cpp_off = run("cpp", bsel="F")
+        cls.cpp_zero = run("cpp", values={cls.B0: 0.0})
+        from _values_file import read_values
+        cls.b0 = read_values()[cls.B0]
+        cls.cpp_double = run("cpp", values={cls.B0: 2.0 * cls.b0})
+        cls.cpp_mis_off = run("cpp", miscentering="T", bsel="F")
+        cls.cpp_mis_zero = run("cpp", miscentering="T", values={cls.B0: 0.0})
+        cls.cpp_mis_double = run("cpp", miscentering="T",
+                                 values={cls.B0: 2.0 * cls.b0})
+        red = dict(reduced_shear="T",
+                   scrit_inv_bins="3.077e-4 4.004e-4 4.428e-4")
+        cls.cpp_red = run("cpp", **red)
+        cls.cpp_red_off = run("cpp", bsel="F", **red)
+        cls.cpp_red_zero = run("cpp", values={cls.B0: 0.0}, **red)
+
+    def test_python_equals_cpp(self):
+        np.testing.assert_allclose(self.py_pw, self.cpp_pw, rtol=1e-12, atol=0)
+        np.testing.assert_allclose(self.py_gl, self.cpp_gl, rtol=1e-6, atol=0)
+
+    def test_python_equals_cpp_with_miscentering(self):
+        np.testing.assert_allclose(self.py_mis, self.cpp_mis, rtol=1e-12,
+                                   atol=0)
+        np.testing.assert_allclose(self.py_mis_gl, self.cpp_mis_gl, rtol=1e-6,
+                                   atol=0)
+
+    def test_zero_amplitude_is_no_selection_bias(self):
+        np.testing.assert_allclose(self.cpp_zero, self.cpp_off, rtol=1e-13,
+                                   atol=0)
+        np.testing.assert_allclose(self.cpp_mis_zero, self.cpp_mis_off,
+                                   rtol=1e-13, atol=0)
+        np.testing.assert_allclose(self.cpp_red_zero, self.cpp_red_off,
+                                   rtol=1e-13, atol=0)
+
+    def test_stack_is_linear_in_the_amplitude(self):
+        # Differences of nearly equal stacks: round-off 2e-10 (measured).
+        np.testing.assert_allclose(self.cpp_double - self.cpp_off,
+                                   2.0 * (self.cpp_pw - self.cpp_off),
+                                   rtol=1e-8, atol=0)
+        np.testing.assert_allclose(self.cpp_mis_double - self.cpp_mis_off,
+                                   2.0 * (self.cpp_mis - self.cpp_mis_off),
+                                   rtol=1e-8, atol=0)
+
+    def test_selection_bias_changes_the_profile(self):
+        ratio = self.cpp_pw / self.cpp_off
+        self.assertGreater(float(ratio[:, -1].min()), 1.02)
+        self.assertLess(float(np.abs(ratio - 1.0).max()), 0.5)
+        self.assertGreater(float(np.abs(self.cpp_red / self.cpp_red_off
+                                        - 1.0).max()), 0.02)
+
+    def test_table_proportional_to_the_selection_is_the_plain_operator(self):
+        """With b_lambda = c S every halo carries the factor 1 + c Bsel(R):
+        the stack is (1 - c) [no bias] + c [the plain Bsel operator with
+        the unit-amplitude factor 1 + Bsel(R)]. The plain operator is the
+        path the other bsel models use (no table)."""
+        from systematics.selection_boost.Bsel import BselModels
+        for extra in ({}, {"miscentering": "T"},
+                      {"profile_method": "gauss_legendre"}):
+            with self.subTest(**extra):
+                pipe, block = _run_ubsel("python", **extra)
+                lensing = pipe.modules[-1]
+                S = np.array(block["sel_function", "S_rich_stack"])
+
+                def stack(c):
+                    block["b_lambda", "b_lambda_rich_stack"] = c * S
+                    self.assertEqual(lensing.execute(block), 0)
+                    return _vals(block)
+
+                none, half, full = stack(0.0), stack(0.4), stack(1.0)
+                np.testing.assert_allclose(half, 0.6 * none + 0.4 * full,
+                                           rtol=1e-12, atol=0)
+                original = BselModels.amplitude_from_table
+                BselModels.amplitude_from_table = property(lambda self: False)
+                try:
+                    self.assertEqual(lensing.execute(block), 0)
+                    plain = _vals(block)
+                finally:
+                    BselModels.amplitude_from_table = original
+                np.testing.assert_allclose(full, plain, rtol=1e-12, atol=0)
+                _, off = _run_ubsel("python", bsel="F", **extra)
+                np.testing.assert_allclose(none, _vals(off), rtol=1e-12,
+                                           atol=0)
+
+
 @unittest.skipUnless(HAS_PIPELINE, _SKIP_MSG)
 class TestGaussLegendreVsAdaptiveQuad(unittest.TestCase):
     """OperatorMax1h2h_gl against an independent adaptive integral.

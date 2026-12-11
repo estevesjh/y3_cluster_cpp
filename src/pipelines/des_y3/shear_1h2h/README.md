@@ -473,7 +473,8 @@ n_lnm = 96                ; default 96
 n_z   = 64                ; default 64
 lob_centers = 25 37.5 52.5 130    ; default; Bsel richness anchor
 bsel = F                  ; default F
-; bsel_model = Costanzi26 ; Costanzi26 | Sunayama23, required if bsel = T
+; bsel_model = Costanzi26 ; Costanzi26 | Sunayama23 | uBsel, required if bsel = T
+;                         ; uBsel also needs the b_lambda module and selection_model = gaussModel
 profile_method = piecewise_approx ; default; or gauss_legendre
 n_los = 64                ; gauss_legendre line-of-sight nodes (default 64)
 n_aperture = 32           ; gauss_legendre aperture nodes (default 32)

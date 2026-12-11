@@ -16,6 +16,11 @@ with
                    src/models/mor_hod_t.hh. The shared ``PHOD`` owns the
                    equation; the production path uses its fused Numba form.
 
+``selection_model = gaussModel`` replaces the EMG richness kernel S_i by the
+two-Gaussian threshold selection function (see the gaussModel block below):
+S_i(ltr, z) = S(>= lam_min | ltr, z) - S(>= lam_max | ltr, z). P_HOD, S_j and
+every published array keep their meaning.
+
 Grid:
     lnM  — linear in [lnm_low, lnm_high], n_lnm points (default 256).
     z    — linear in [zt_low, zt_high], n_z_shared points (default 64).
@@ -29,12 +34,21 @@ Reads (ini options):
                                      sigma_z * (1 + z_true) on the true-z grid
     sel_function/{zt_low, zt_high, lnm_low, lnm_high}            envelope
     sel_function/{n_lnm, n_z_shared, L_z, N_q}                   grid knobs
+    sel_function/selection_model     'emg' (default): plob_ltr EMG kernel;
+                                     'gaussModel': two-Gaussian threshold
+                                     selection function
+    sel_function/gauss_z_edges       true-redshift bin edges of the
+                                     gaussModel numbers (default: the
+                                     unique zob_min/zob_max edges)
 
 Reads (datablock):
     cluster_mor/{log10_Mmin, log10_M1|log10_ratio, alpha, epsilon,
                  sigma_lambda, z_pivot?}
     plob_ltr_params/{z, a_tau, b_tau, a_mu, b_mu, a_sig, b_sig,
-                     a_fprj, b_fprj}
+                     a_fprj, b_fprj}                (emg model only)
+    sel_gauss_params/{A, alpha, B, beta, C, gamma, w, d, r}_z<k>
+                     the nine gaussModel numbers of true-redshift bin k
+                     (gaussModel only; set them in the values file)
 
 Writes to datablock (section "sel_function"):
     lnM       (n_lnm,)             shared mass grid
@@ -56,7 +70,7 @@ from numba import njit
 # other (ModuleNotFoundError), cross-poisoning parallel test runs
 # and cosmosis runs. Re-enable only together with the module-name
 # unification fix in sel_kernels.py.
-from scipy.special import erf, erfcx
+from scipy.special import erf, erfcx, ndtr
 
 _PIPELINES_DIR = str(Path(__file__).resolve().parents[1])
 if _PIPELINES_DIR not in sys.path:
@@ -480,6 +494,273 @@ def _seam_weight(z_grid, excl_lo, excl_hi):
 
 
 # ---------------------------------------------------------------------------
+# gaussModel — two-Gaussian threshold selection function
+# ---------------------------------------------------------------------------
+#
+# Selected with ``selection_model = gaussModel``. It gives the probability
+# that a halo of intrinsic richness ``ltr`` at true redshift z is the host
+# of a redMaPPer cluster with observed richness at or above ``lam_cut``.
+# With u = 2 lam_cut / (lam_cut + ltr) and Phi the normal CDF:
+#
+#   f_miss   = min[A (ltr / 20)^-alpha, 0.98]                         (11)
+#   lam_c    = B lam_cut (lam_cut / 20)^beta
+#   sigma_c  = C (lam_cut / 20)^-gamma                                (12)
+#   mu_cl    = 2 lam_cut / (lam_cut + lam_c)
+#   sig_cl   = sigma_c mu_cl (2 - mu_cl) / 2
+#   mu_cont  = mu_cl + d,      sig_cont = r sig_cl                    (13)
+#   u_cut    = 2 lam_cut / (lam_cut + ltr)                            (14)
+#   S(>= lam_cut | ltr, z) = (1 - f_miss)
+#       [w Phi((mu_cl - u_cut) / sig_cl)
+#        + (1 - w) Phi((mu_cont - u_cut) / sig_cont)]                 (15)
+#
+# Equation numbers are those of Section 9.2 of the note "Measuring the
+# selection function without binning: a binomial likelihood" (2026-12-10).
+#
+# The nine numbers (A, alpha, B, beta, C, gamma, w, d, r) are one set per
+# true-redshift bin and are read every sample from the datablock section
+# ``sel_gauss_params`` as ``<name>_z<k>``, so they are set, or sampled, in
+# the values file. The fitted values are the Section 9.1 table of the note
+# (joint binomial fit to the full-sky Buzzard halo catalogue, thresholds
+# 6.4 to 47.4, ClEvaR membership matching). They are constant inside a
+# redshift bin and jump at the bin edges; outside the first and last edge
+# the nearest bin is used. On the shared true-z grid a node whose cell
+# straddles a bin edge takes the cell-weighted mean of the two bins, so
+# that true-z integrals place the jump at the edge.
+
+SELECTION_MODELS = {'emg': 'emg', 'gaussmodel': 'gaussModel'}
+GAUSS_MODEL_SECTION = 'sel_gauss_params'
+GAUSS_MODEL_NAMES = ('A', 'alpha', 'B', 'beta', 'C', 'gamma', 'w', 'd', 'r')
+GAUSS_MODEL_LAMBDA_PIVOT = 20.0
+GAUSS_MODEL_FMISS_MAX = 0.98
+# Nodes of the table of the host fraction over 0 <= u <= 2.
+GAUSS_MODEL_TABLE_SIZE = 4097
+
+
+def _gauss_model_f_miss(ltr, A, alpha):
+    """Missed fraction of a halo of intrinsic richness ``ltr``, Eq. (11)."""
+    ltr = np.asarray(ltr, dtype=np.float64)
+    with np.errstate(divide='ignore'):
+        f_miss = A * (ltr / GAUSS_MODEL_LAMBDA_PIVOT) ** (-alpha)
+    return np.minimum(f_miss, GAUSS_MODEL_FMISS_MAX)
+
+
+def _gauss_model_components(lam_cut, B, beta, C, gamma, d, r):
+    """Means and widths in u of the cluster and cont components for one
+    threshold, Eqs. (12)-(13). Returns (mu_cl, sig_cl, mu_cont, sig_cont)."""
+    x = lam_cut / GAUSS_MODEL_LAMBDA_PIVOT
+    lam_c = B * lam_cut * x ** beta
+    sigma_c = C * x ** (-gamma)
+    mu_cl = 2.0 * lam_cut / (lam_cut + lam_c)
+    sig_cl = sigma_c * mu_cl * (2.0 - mu_cl) / 2.0
+    return mu_cl, sig_cl, mu_cl + d, r * sig_cl
+
+
+def _gauss_model_host_fraction(lam_cut, ltr, B, beta, C, gamma, w, d, r):
+    """Fraction of host haloes with observed richness >= ``lam_cut``: the
+    square bracket of Eq. (15)."""
+    mu_cl, sig_cl, mu_cont, sig_cont = _gauss_model_components(
+        lam_cut, B, beta, C, gamma, d, r)
+    u_cut = 2.0 * lam_cut / (lam_cut + np.asarray(ltr, dtype=np.float64))
+    return (w * ndtr((mu_cl - u_cut) / sig_cl)
+            + (1.0 - w) * ndtr((mu_cont - u_cut) / sig_cont))
+
+
+def _gauss_model_selection(lam_cut, ltr, A, alpha, B, beta, C, gamma, w, d, r):
+    """Threshold selection function S(>= lam_cut | ltr), Eq. (15).
+
+    The nine numbers are those of one redshift bin. Everything broadcasts.
+    """
+    return ((1.0 - _gauss_model_f_miss(ltr, A, alpha))
+            * _gauss_model_host_fraction(lam_cut, ltr, B, beta, C, gamma,
+                                         w, d, r))
+
+
+def _gauss_model_bin(lam_min, lam_max, ltr, **params):
+    """Observed-richness kernel S_i(ltr) of the bin [lam_min, lam_max):
+    Eq. (15) at both edges, subtracted."""
+    return (_gauss_model_selection(lam_min, ltr, **params)
+            - _gauss_model_selection(lam_max, ltr, **params))
+
+
+def _gauss_model_z_index(z, z_edges):
+    """Redshift bin of each true z; the nearest bin outside the edges."""
+    n_bins = len(z_edges) - 1
+    index = np.searchsorted(z_edges, z, side='right') - 1
+    return np.clip(index, 0, n_bins - 1)
+
+
+def _gauss_model_z_weights(z, z_edges):
+    """Fraction of each true-z node's cell inside each redshift bin.
+
+    The numbers of the model jump at the redshift-bin edges. Sampling that
+    step at the nodes of the shared grid misplaces it by up to half a grid
+    step, an O(dz) error on every true-z integral (0.3% on the counts at
+    128 nodes). Each node owns the cell bounded by the midpoints to its
+    neighbours, and the per-bin kernels are averaged with the fraction of
+    that cell in each bin, as ``_seam_weight`` does for the seam. The
+    first and last bins extend to all lower and higher redshifts.
+
+    Returns an array of shape (n_z, n_bins) whose rows sum to one.
+    """
+    z = np.atleast_1d(np.asarray(z, dtype=float))
+    z_edges = np.asarray(z_edges, dtype=float)
+    n_bins = z_edges.size - 1
+    if z.size == 1:
+        weights = np.zeros((1, n_bins))
+        weights[0, _gauss_model_z_index(z, z_edges)[0]] = 1.0
+        return weights
+    mid = 0.5 * (z[1:] + z[:-1])
+    cell_lo = np.concatenate([[2.0 * z[0] - mid[0]], mid])
+    cell_hi = np.concatenate([mid, [2.0 * z[-1] - mid[-1]]])
+    bin_lo = np.concatenate([[-np.inf], z_edges[1:-1]])
+    bin_hi = np.concatenate([z_edges[1:-1], [np.inf]])
+    overlap = (np.minimum(cell_hi[:, None], bin_hi[None, :])
+               - np.maximum(cell_lo[:, None], bin_lo[None, :]))
+    return np.clip(overlap, 0.0, None) / (cell_hi - cell_lo)[:, None]
+
+
+# --- Production evaluation: host-fraction table + fused Numba kernel --------
+#
+# Evaluating Eq. (15) directly costs two normal CDFs per (node, edge): ten
+# transcendental passes over the (n_lnm, n_z, N_q) tensor, ~120 ms/sample
+# on the production grid. The square bracket of Eq. (15) depends on the
+# halo only through u_cut = 2 lam_cut / (lam_cut + ltr), which lies in
+# (0, 2]. ``_gauss_model_prepare`` therefore tabulates the bracket and its
+# u-derivative per (redshift bin, edge) on a uniform u grid, and the kernel
+# below reads it with cubic Hermite interpolation. What is left per node
+# is one log + exp for the missed fraction and one division per edge.
+# The table costs a few ms and is rebuilt only when the nine numbers
+# change (``_gauss_model_tables``), so a run with fixed numbers builds it
+# once. The interpolation error is h^4 max|d^4/du^4| / 384, below 1e-10
+# for the fitted numbers (h = 2 / 4096, narrowest component 0.036 in u);
+# the tests compare the kernel with the direct formula.
+
+def _read_gauss_model(source, n_zbins):
+    """The nine numbers per redshift bin, from the datablock."""
+    model = {}
+    for name in GAUSS_MODEL_NAMES:
+        try:
+            model[name] = np.array(
+                [source.scalar(GAUSS_MODEL_SECTION, f'{name}_z{k}')
+                 for k in range(n_zbins)], dtype=np.float64)
+        except Exception as error:
+            raise ValueError(
+                "sel_function: selection_model = gaussModel needs "
+                f"{GAUSS_MODEL_SECTION}/{name}_z0 ... {name}_z{n_zbins - 1} "
+                "in the datablock; set them in the values file") from error
+    return model
+
+
+def _gauss_model_prepare(model, lam_edges):
+    """Return ``model`` with the tables of the fused kernel: the bin edges
+    and the host fraction and its u-derivative on the uniform u grid,
+    shape (n_zbins, n_edges, GAUSS_MODEL_TABLE_SIZE)."""
+    lam_edges = np.ascontiguousarray(lam_edges, dtype=np.float64)
+    n_zbins = model['A'].size
+    u = np.linspace(0.0, 2.0, GAUSS_MODEL_TABLE_SIZE)
+    value = np.empty((n_zbins, lam_edges.size, u.size))
+    slope = np.empty_like(value)
+    for zbin in range(n_zbins):
+        p = {name: model[name][zbin] for name in GAUSS_MODEL_NAMES}
+        for edge_index, edge in enumerate(lam_edges):
+            mu_cl, sig_cl, mu_cont, sig_cont = _gauss_model_components(
+                edge, p['B'], p['beta'], p['C'], p['gamma'], p['d'], p['r'])
+            x_cl = (mu_cl - u) / sig_cl
+            x_cont = (mu_cont - u) / sig_cont
+            value[zbin, edge_index] = (p['w'] * ndtr(x_cl)
+                                       + (1.0 - p['w']) * ndtr(x_cont))
+            slope[zbin, edge_index] = -_INV_SQRT_2PI * (
+                p['w'] * np.exp(-0.5 * x_cl * x_cl) / sig_cl
+                + (1.0 - p['w']) * np.exp(-0.5 * x_cont * x_cont) / sig_cont)
+    return dict(model, lam_edges=lam_edges, host_table=value,
+                host_slope=slope)
+
+
+def _gauss_model_tables(source, lam_edges, n_zbins, cache):
+    """Current gaussModel numbers and their tables, rebuilt only when the
+    numbers in the datablock change."""
+    model = _read_gauss_model(source, n_zbins)
+    fingerprint = b''.join(model[name].tobytes()
+                           for name in GAUSS_MODEL_NAMES)
+    if cache.get('fingerprint') != fingerprint:
+        cache['fingerprint'] = fingerprint
+        cache['model'] = _gauss_model_prepare(model, lam_edges)
+    return cache['model']
+
+
+@njit(cache=False, error_model='numpy')
+def _gauss_model_cdf_stacked_nb(ltr, lam_edges, z_weights, A, alpha,
+                                table, slope, out):
+    n_lnm, n_z, n_q = ltr.shape
+    n_edges = lam_edges.shape[0]
+    n_zbins = z_weights.shape[1]
+    n_u = table.shape[2]
+    du = 2.0 / (n_u - 1)
+    inv_du = 1.0 / du
+    for k in range(n_lnm):
+        for zi in range(n_z):
+            for q in range(n_q):
+                x = ltr[k, zi, q]
+                if x < 0.0:
+                    x = 0.0
+                for e in range(n_edges):
+                    out[e, k, zi, q] = 1.0
+                log_x = math.log(x / GAUSS_MODEL_LAMBDA_PIVOT) if x > 0.0 else 0.0
+                for b in range(n_zbins):
+                    wz = z_weights[zi, b]
+                    if wz <= 0.0:
+                        continue
+                    # Missed fraction, Eq. (11).
+                    if x > 0.0:
+                        f_miss = A[b] * math.exp(-alpha[b] * log_x)
+                    elif alpha[b] > 0.0:
+                        f_miss = GAUSS_MODEL_FMISS_MAX
+                    elif alpha[b] == 0.0:
+                        f_miss = A[b]
+                    else:
+                        f_miss = 0.0
+                    if f_miss > GAUSS_MODEL_FMISS_MAX:
+                        f_miss = GAUSS_MODEL_FMISS_MAX
+                    found = wz * (1.0 - f_miss)
+                    for e in range(n_edges):
+                        # u_cut of Eq. (14), then the tabulated bracket of
+                        # Eq. (15) by cubic Hermite interpolation.
+                        t = 2.0 * lam_edges[e] / (lam_edges[e] + x) * inv_du
+                        i = int(t)
+                        if i > n_u - 2:
+                            i = n_u - 2
+                        s = t - i
+                        s1 = 1.0 - s
+                        host = (
+                            (1.0 + 2.0 * s) * s1 * s1 * table[b, e, i]
+                            + s * s * (3.0 - 2.0 * s) * table[b, e, i + 1]
+                            + du * s * s1 * (s1 * slope[b, e, i]
+                                             - s * slope[b, e, i + 1]))
+                        out[e, k, zi, q] -= found * host
+
+
+def _gauss_model_cdf_stacked(ltr, z_weights, model):
+    """1 - S(>= edge | ltr, z) at every edge, on the (n_lnm, n_z, N_q) nodes.
+
+    This is the probability that the halo has no cluster at or above the
+    edge, missed haloes included, so it plays the role of the EMG CDF in
+    ``execute()``: differencing two edges gives the richness-bin kernel.
+    ``model`` comes from ``_gauss_model_prepare``. ``z_weights`` are the
+    cell weights of the true-z grid along axis 1 of ``ltr``: a node whose
+    cell straddles a redshift-bin edge gets the cell-weighted mean of the
+    two bins (``_gauss_model_z_weights``).
+    """
+    ltr = np.ascontiguousarray(ltr, dtype=np.float64)
+    out = np.empty((model['lam_edges'].size,) + ltr.shape, dtype=np.float64)
+    _gauss_model_cdf_stacked_nb(
+        ltr, model['lam_edges'],
+        np.ascontiguousarray(z_weights, dtype=np.float64),
+        model['A'], model['alpha'],
+        model['host_table'], model['host_slope'], out)
+    return [out[edge_index] for edge_index in range(out.shape[0])]
+
+
+# ---------------------------------------------------------------------------
 # HOD MOR — Poisson(mu_sat) * Gauss(lambda_sigma * mu_sat), truncated at 0
 # and renormalized. Matches src/models/mor_hod_t.hh line-for-line.
 # ---------------------------------------------------------------------------
@@ -612,6 +893,19 @@ def setup(options):
             "sel_function: sigma_z_evolution must be 'constant' or "
             f"'one_plus_z', got {cfg['sigma_z_evolution']!r}")
 
+    # Observed-richness kernel: the EMG projection kernel or the
+    # two-Gaussian threshold selection function.
+    try:
+        model = options.get_string(
+            option_section, 'selection_model', default='emg')
+    except Exception:
+        model = 'emg'
+    if model.strip().lower() not in SELECTION_MODELS:
+        raise ValueError(
+            "sel_function: selection_model must be 'emg' or 'gaussModel', "
+            f"got {model!r}")
+    cfg['selection_model'] = SELECTION_MODELS[model.strip().lower()]
+
     # Envelope of the downstream integration volume. Pass-through so the
     # feeder clips its per-bin grids to the same box.
     cfg['zt_low']   = _read_scalar_or_first(options, option_section, 'zt_low',
@@ -692,6 +986,31 @@ def setup(options):
                 f"sel_function: axis '{key}' size {cfg[key].size} != {n}")
     cfg['n_bins'] = n
     _warmup_numba_kernels()
+    if cfg['selection_model'] == 'gaussModel':
+        # True-redshift bins of the gaussModel numbers: by default the
+        # redshift bins of the wall, which are the bins of the fit.
+        try:
+            z_edges = _read_array(options, option_section, 'gauss_z_edges')
+        except Exception:
+            z_edges = _unique_edges(cfg['zob_min'], cfg['zob_max'])
+        if z_edges.size < 2 or np.any(np.diff(z_edges) <= 0.0):
+            raise ValueError(
+                "sel_function: gauss_z_edges must be increasing, got "
+                f"{z_edges.tolist()}")
+        cfg['gauss_z_edges'] = z_edges
+        cfg['gauss_z_weights'] = _gauss_model_z_weights(
+            cfg['z_grid'], z_edges)
+        # The numbers themselves come from the datablock every sample;
+        # their tables are cached here until the numbers change.
+        cfg['_gauss_cache'] = {}
+        print("[sel_function] selection_model = gaussModel, "
+              f"{z_edges.size - 1} true-z bins with edges "
+              f"{z_edges.tolist()}", flush=True)
+        # JIT-compile the fused kernel on arrays typed as in execute().
+        one = np.ones(1, dtype=np.float64)
+        _gauss_model_cdf_stacked_nb(
+            np.ones((1, 1, 1)), one, np.ones((1, 1)), one, one,
+            np.ones((1, 1, 2)), np.ones((1, 1, 2)), np.empty((1, 1, 1, 1)))
     return cfg
 
 
@@ -907,7 +1226,6 @@ def execute(block, config):
 
     source = dm.DataBlockSource(block)
     phod = dm.PHOD.from_source(source)
-    plob = _make_plob_splines(block, config['_plob_cache'])
 
     n_bins = config['n_bins']
 
@@ -926,29 +1244,9 @@ def execute(block, config):
         config['L_lam'])
     dt_phod_ms = 1000.0 * (time.perf_counter() - t_phod)
 
-    # S_i(lam_k, z) — closed form via CDF differencing at the unique bin
-    # edges. plob_ltr_params are frozen Y3 splines, so mu/sigma/tau/fprj
-    # evaluation on (lam_k, z) is pure numpy broadcasting; differencing
-    # 5 edge CDFs gives the 4 unique S_i tables in one shot.
-    #
-    # Pass the 1-D z_grid (not a pre-broadcast (n_lnm, n_z, n_q) tensor)
-    # so _plob_params can evaluate the 8 splines on 64 z-nodes only and
-    # broadcast internally.  This single change saves ~130 ms/sample on
-    # the (256, 64, 32) grid.
     n_lnm = lnm_grid.size
     n_z   = z_grid.size
 
-    # work_dtype=float32: sigma/tau/fprj come out of transcendental
-    # passes whose float32 error (7.9e-7 max relative on S_i, where S_i
-    # > 1e-3 of peak) is the same order as the erfcx/Phi polynomials
-    # already used downstream, for ~7.4 ms/sample. mu stays float64
-    # inside _plob_params either way. Drop the kwarg to get bit-exact
-    # float64 back.
-    mu_p, sig_p, tau_p, fprj_p = _plob_params(lam_k, z_grid, plob,
-                                              work_dtype=np.float32)
-    # mu_p, sig_p, tau_p, fprj_p are already broadcast to the full
-    # (n_lnm, n_z, n_q) tensor via the mu = a_mu + b_mu * ltr line inside
-    # _plob_params (with ltr = lam_k).
     # The selection module owns the lambda partition.  Publish it so bsel
     # and all offline consumers use the same edges instead of maintaining a
     # second hard-coded copy.
@@ -959,13 +1257,51 @@ def execute(block, config):
         config['zob_min'], dtype=float)
     block['sel_function', 'zob_max'] = np.asarray(
         config['zob_max'], dtype=float)
-    cdfs_at_edge = _cdf_lob_stacked(edges, mu_p, sig_p, tau_p, fprj_p)
+    block['sel_function', 'selection_model'] = config.get(
+        'selection_model', 'emg')
+
+    if config.get('selection_model', 'emg') == 'gaussModel':
+        # Two-Gaussian threshold selection function: 1 - S(>= edge) at the
+        # unique bin edges, with the numbers of each node's true-z bin
+        # (cell-weighted where a node's cell straddles a bin edge).
+        gauss_model = _gauss_model_tables(
+            source, edges, config['gauss_z_edges'].size - 1,
+            config['_gauss_cache'])
+        cdfs_at_edge = _gauss_model_cdf_stacked(
+            lam_k, config['gauss_z_weights'], gauss_model)
+    else:
+        # S_i(lam_k, z) — closed form via CDF differencing at the unique
+        # bin edges. plob_ltr_params are frozen Y3 splines, so
+        # mu/sigma/tau/fprj evaluation on (lam_k, z) is pure numpy
+        # broadcasting; differencing 5 edge CDFs gives the 4 unique S_i
+        # tables in one shot.
+        #
+        # Pass the 1-D z_grid (not a pre-broadcast (n_lnm, n_z, n_q)
+        # tensor) so _plob_params can evaluate the 8 splines on 64 z-nodes
+        # only and broadcast internally.  This single change saves
+        # ~130 ms/sample on the (256, 64, 32) grid.
+        #
+        # work_dtype=float32: sigma/tau/fprj come out of transcendental
+        # passes whose float32 error (7.9e-7 max relative on S_i, where
+        # S_i > 1e-3 of peak) is the same order as the erfcx/Phi
+        # polynomials already used downstream, for ~7.4 ms/sample. mu
+        # stays float64 inside _plob_params either way. Drop the kwarg to
+        # get bit-exact float64 back.
+        plob = _make_plob_splines(block, config['_plob_cache'])
+        mu_p, sig_p, tau_p, fprj_p = _plob_params(lam_k, z_grid, plob,
+                                                  work_dtype=np.float32)
+        # mu_p, sig_p, tau_p, fprj_p are already broadcast to the full
+        # (n_lnm, n_z, n_q) tensor via the mu = a_mu + b_mu * ltr line
+        # inside _plob_params (with ltr = lam_k).
+        cdfs_at_edge = _cdf_lob_stacked(edges, mu_p, sig_p, tau_p, fprj_p)
 
     # First contract the PHOD × PLOB_LTR integrand over true richness for
     # every unique lambda edge. For one edge e, the quantity is
     #
     #   E_e(M,z) = integral[d ltr * P_HOD(ltr|M,z)
-    #                         * F_PLOB(edge_e|ltr,z)].
+    #                         * F_PLOB(edge_e|ltr,z)],
+    #
+    # with F_PLOB the EMG CDF or, for gaussModel, 1 - S(>= edge_e|ltr,z).
     #
     # The result is a 2-D (lnM, z) surface per edge. A configured observed
     # richness bin is then just E_hi - E_lo, so no second observed-richness

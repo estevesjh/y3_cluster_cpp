@@ -181,6 +181,11 @@ def setup(options):
         cfg["bsel"] = False
     if cfg["bsel"]:
         cfg["bsel_model"] = options.get_string(option_section, "bsel_model")
+        if cfg["bsel_model"] == "uBsel":
+            raise ValueError(
+                "shear1h2h_max_explicit_gl: bsel_model = uBsel "
+                "(b_lambda table amplitude) is not implemented here; use "
+                "Shear1h2hMax")
     return cfg
 
 

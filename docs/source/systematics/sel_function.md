@@ -116,6 +116,102 @@ observed-richness integral is analytic, `PLOB_LTR` enters through its CDF at
 the two bin edges. This avoids materializing a redundant
 `(lambda_true, lambda_observed)` tensor.
 
+## Gaussian threshold model (`selection_model = gaussModel`)
+
+The default observed-richness kernel is the EMG projection kernel
+(`selection_model = emg`). `gaussModel` replaces it by a two-Gaussian
+threshold selection function fitted to the Buzzard halo catalogue with an
+unbinned binomial likelihood: the probability that a halo of intrinsic
+richness $\lambda^{\rm tr}$ at true redshift $z^{\rm tr}$ hosts a
+redMaPPer cluster with $\lambda^{\rm ob}\ge\lambda_{\rm cut}$. With
+$\Phi$ the normal cumulative distribution function,
+
+$$
+\begin{aligned}
+f^{\rm miss} &= \min\!\left[A\left(\frac{\lambda^{\rm tr}}{20}\right)^{-\alpha},\,0.98\right],\\
+\lambda_{\rm c} &= B\,\lambda_{\rm cut}\left(\frac{\lambda_{\rm cut}}{20}\right)^{\beta},
+\qquad
+\sigma_{\rm c} = C\left(\frac{\lambda_{\rm cut}}{20}\right)^{-\gamma},\\
+\mu^{\rm cl} &= \frac{2\lambda_{\rm cut}}{\lambda_{\rm cut}+\lambda_{\rm c}},
+\qquad
+\sigma^{\rm cl} = \sigma_{\rm c}\,\frac{\mu^{\rm cl}(2-\mu^{\rm cl})}{2},
+\qquad
+\mu^{\rm cont} = \mu^{\rm cl}+d,
+\qquad
+\sigma^{\rm cont} = r\,\sigma^{\rm cl},\\
+u_{\rm cut} &= \frac{2\lambda_{\rm cut}}{\lambda_{\rm cut}+\lambda^{\rm tr}},\\
+\mathcal S(\ge\lambda_{\rm cut}\mid\lambda^{\rm tr},z^{\rm tr})
+&= \left(1-f^{\rm miss}\right)\left[
+w\,\Phi\!\left(\frac{\mu^{\rm cl}-u_{\rm cut}}{\sigma^{\rm cl}}\right)
++(1-w)\,\Phi\!\left(\frac{\mu^{\rm cont}-u_{\rm cut}}{\sigma^{\rm cont}}\right)\right].
+\end{aligned}
+$$
+
+The kernel of a richness bin is the difference at its two edges,
+$\mathcal S_i = \mathcal S(\ge\lambda_i^{\min}) -
+\mathcal S(\ge\lambda_i^{\max})$. The HOD contraction, the photo-$z$
+kernel $\mathcal S_j$ and every published array are unchanged, so
+`NumCountsSel` and `Shear1h2hMax` use it without any change.
+
+**The nine numbers.** $(A,\alpha,B,\beta,C,\gamma,w,d,r)$ are one set per
+true-redshift bin. The module holds no copy of them: it reads
+`sel_gauss_params/<name>_z<k>` from the datablock every sample, so they are
+set, or sampled, in the values file.
+`paper_baseline/values_paper_baseline.ini` carries the fitted values for the
+bins $0.20$–$0.35$, $0.35$–$0.50$ and $0.50$–$0.65$. The redshift bins are
+the bins of the wall (`zob_min`, `zob_max`) unless `gauss_z_edges` is given;
+below the first and above the last edge the nearest bin is used.
+
+**Evaluation.** The square bracket depends on the halo only through
+$u_{\rm cut}\in(0,2]$. It is tabulated per (redshift bin, edge) on 4097
+nodes in $u_{\rm cut}$ and read by cubic Hermite interpolation inside one
+fused Numba loop; the table is rebuilt only when the numbers in the
+datablock change. On the production grid the module takes 42 ms per sample
+against 55 ms for the EMG kernel, and the data vectors agree with the direct
+two-CDF evaluation to $2\times10^{-13}$.
+
+**Where it is less accurate than the EMG kernel.**
+
+- *Redshift-bin edges.* The numbers jump at $z^{\rm tr}=0.35$ and $0.50$,
+  so `S_rich_stack` is no longer smooth in true redshift, which the
+  composite true-$z$ rule assumes. A node whose cell straddles an edge
+  takes the cell-weighted mean of the two bins. Against a dense reference
+  (`n_z_shared = 2048`, 64 nodes per panel) the production setting
+  (`n_z_shared = 128`, 8 nodes per panel) differs by up to 0.19% in the
+  counts and 0.33% in the shear; the EMG kernel is within 0.013% on the
+  same test. `n_z_shared = 1024` brings the counts to 0.013%, and the shear
+  stays at 0.20% until `n_z_panel` is raised.
+- *Plateau.* Far up the plateau ($\lambda^{\rm tr}$ more than about five
+  times the lower edge) the difference of two thresholds is negative by up
+  to $3\times10^{-6}$, because the cont component of the lower threshold
+  is wider in $u_{\rm cut}$. The module evaluates the difference as
+  written.
+- *Range of the fit.* Thresholds 6.4 to 47.4 were fitted. The edges 60 and
+  200 of the wall use the power laws outside that range.
+
+Only this module knows the option. `bsel.py` and the explicit 3-D reference
+pipelines evaluate the EMG kernel themselves and do not follow it.
+
+### Companion table `b_lambda`
+
+With `selection_model = gaussModel` a second module,
+`selection_richness/python/b_lambda.py`, can run right after
+`sel_function`. It repeats the richness integral with the selection-bias
+amplitude inside,
+
+$$
+b_{\lambda,i}(M, z) = \int d\lambda\, P(\lambda \mid M, z)
+ \big[\mathcal S_i^{\min} A_i^{\min} - \mathcal S_i^{\max} A_i^{\max}\big],
+$$
+
+on the same grid, bins and richness nodes, and writes
+`b_lambda/{lnM, z, b_lambda_rich_stack, b_lambda_stack}`. It has no
+options of its own beyond `file` (and `sel_function_section`, default
+`sel_function`): it reads the `[sel_function]` options, the
+`sel_gauss_params` numbers and `boost_selection_ubsel/{b0, G, u0}`
+from the datablock. `Shear1h2hMax` uses the table with
+`bsel_model = uBsel`; see {doc}`bsel_profile`.
+
 ## CosmoSIS setup
 
 ```ini
@@ -158,6 +254,8 @@ N_q    = 32
 | `n_z_shared` | shared $z$ nodes | — | 64 |
 | `N_q` | Gauss–Legendre nodes of the $\lambda^{\rm tr}$ quadrature | — | 32 |
 | `L_lam`, `L_z` | quadrature bracket half-widths | units of $\sigma$ | 6.0, 6.0 |
+| `selection_model` | observed-richness kernel: `emg` or `gaussModel` | — | `emg` |
+| `gauss_z_edges` | true-redshift bin edges of the `gaussModel` numbers | — | unique `zob_min`/`zob_max` edges |
 
 ### Numerical precision: choosing `n_lnm`
 
@@ -200,7 +298,8 @@ contains the baseline Git commit.
 | DataBlock input | Meaning | Units / shape | Produced by |
 |---|---|---|---|
 | `cluster_mor/{log10_Mmin, log10_M1 \| log10_ratio, alpha, epsilon, sigma_lambda}` | shifted-Poisson HOD richness–mass parameters | — | sampler (values file) |
-| `plob_ltr_params/*` | EMG projection-kernel coefficient splines (optional; falls back to `PrjParams.default()`) | — | `prj_params` module / in-code fallback |
+| `plob_ltr_params/*` | EMG projection-kernel coefficient splines (optional; falls back to `PrjParams.default()`); `emg` only | — | `prj_params` module / in-code fallback |
+| `sel_gauss_params/{A, alpha, B, beta, C, gamma, w, d, r}_z<k>` | the nine `gaussModel` numbers of true-redshift bin $k$; `gaussModel` only, required | — | sampler (values file) |
 
 ## DataBlock outputs
 
@@ -212,5 +311,6 @@ contains the baseline Git commit.
 | `sel_function/S_rich_stack` | richness factor $S_i(\ln M, z)$ alone (no photo-$z$ step, no seam), same layout; smooth in $z$, read by the composite true-$z$ rule | `(12, 64, 192)` | same |
 | `sel_function/sigma_z`, `sigma_z_one_plus_z` | per-bin photo-$z$ width; 1 if it scales as $(1+z)$ | `(12,)`, scalar | same |
 | `sel_function/zt_excl_low`, `zt_excl_high` | true-$z$ seam (inactive when high $\le$ low) | scalars | same |
+| `sel_function/selection_model` | the kernel in use, `emg` or `gaussModel` | string | — |
 | `sel_function/lambda_edges` | unique observed-richness bin edges used by the selection wall | `(5,)` | `bsel.py` |
 | `sel_function/lambda_centres` | arithmetic centres of those edges | `(4,)` | `bsel.py` and shear consumers |

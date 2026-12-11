@@ -270,6 +270,45 @@ class TestBselModels(unittest.TestCase):
             block, "Sunayama23", "boost_selection_sunayama"),
             Shear1h2hMaxSelSunayama23)
 
+    def test_ubsel_radial_factor(self):
+        """1 + Bsel(R), Bsel = f(x)/f(1), f = 1 - exp[-(x/x0)^a],
+        x = R / [R_lambda(lob) (1 + z)]; numbers from the values file."""
+        from systematics.selection_boost.uBsel import (
+            SECTION, uBsel)
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from _values_file import read_values
+        values = read_values()
+        a, x0 = values[SECTION, "a"], values[SECTION, "x0"]
+        model = uBsel.from_source(
+            {key: value for key, value in values.items()
+             if key[0] == SECTION})
+        lob, z = 37.5, 0.42
+        scale = (lob / 100.0) ** 0.2 * (1.0 + z)
+        R = np.geomspace(0.05, 30.0, 40)
+        f = lambda x: 1.0 - np.exp(-(x / x0) ** a)
+        np.testing.assert_allclose(model(R, lob, z),
+                                   1.0 + f(R / scale) / f(1.0), rtol=1e-13)
+        # One at the centre, two at the aperture radius, a plateau beyond.
+        self.assertEqual(float(model(0.0, lob, z)), 1.0)
+        self.assertAlmostEqual(float(model(scale, lob, z)), 2.0, places=13)
+        self.assertAlmostEqual(float(model(1e3, lob, z)), 1.0 + 1.0 / f(1.0),
+                               places=12)
+        h = 1e-6 * R
+        numeric = (model(R + h, lob, z) - model(R - h, lob, z)) / (2.0 * h)
+        # atol: the derivative underflows on the plateau, where the
+        # central difference is round-off.
+        np.testing.assert_allclose(model.derivative(R, lob, z), numeric,
+                                   rtol=1e-7, atol=1e-8)
+        with self.assertRaises(ValueError):
+            uBsel(a=-1.0, x0=x0)
+        tagged = BselModels("uBsel", model)
+        self.assertTrue(tagged.amplitude_from_table)
+        np.testing.assert_allclose(tagged(R, bin_index=0, lob=lob, z=z),
+                                   model(R, lob, z))
+        self.assertFalse(
+            BselModels("Costanzi26", BselCostanzi26(0.1, 0.9, -0.5, 4.0))
+            .amplitude_from_table)
+
     def test_dispatcher(self):
         costanzi = BselModels("Costanzi26", BselCostanzi26(0.1, 0.92, -0.53, 4.1))
         sunayama = BselModels("Sunayama23", BselSunayama23([1.2], [1.0], 0.1))

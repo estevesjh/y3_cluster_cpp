@@ -447,18 +447,55 @@ namespace y3_cluster {
             out[k * nq + q] = sel(lnm_nodes[k], xs_[q]);
         return out;
       }
+      return tabulate_rich(s, b, lnm_nodes, "sel_function", "S_rich_stack");
+    }
+
+    // The same for another richness-factor table on the sel_function grid,
+    // layout (n_bins, n_z, n_lnm): table(lnM_k, z_q) x exact S_j x seam.
+    // Used for b_lambda/b_lambda_rich_stack, the selection-bias amplitude
+    // that stacks with the same photo-z factor as S_rich_stack. Needs the
+    // factorised rule (z_rule = composite with the sel_function outputs);
+    // sel_interp picks the tensor spline or pointwise bilinear.
+    std::vector<double>
+    tabulate_rich(cosmosis::DataBlock& s, int b,
+                  std::vector<double> const& lnm_nodes,
+                  std::string const& section, std::string const& key) const
+    {
+      std::size_t const nk = lnm_nodes.size(), nq = xs_.size();
+      std::vector<double> out(nk * nq, 0.0);
+      if (!factored_)
+        throw std::runtime_error(
+          label_ + ": " + section + "/" + key + " needs z_rule = composite "
+          "and the factorised sel_function outputs");
       using doubles = std::vector<double>;
       auto const& lnm = s.view<doubles>("sel_function", "lnM");
       auto const& zt = s.view<doubles>("sel_function", "z");
-      auto const& nd =
-        s.view<cosmosis::ndarray<double>>("sel_function", "S_rich_stack");
+      auto const& nd = s.view<cosmosis::ndarray<double>>(section, key);
       auto ext = nd.extents();
       if (ext.size() != 3 || ext[1] != zt.size() || ext[2] != lnm.size())
         throw std::runtime_error(
-          "sel_function/S_rich_stack must be (n_bins, n_z, n_lnm)");
+          section + "/" + key + " must be (n_bins, n_z, n_lnm) on the "
+          "sel_function grid");
       if (b < 0 || static_cast<std::size_t>(b) >= ext[0])
-        throw std::runtime_error("sel_function: bin_index out of range");
+        throw std::runtime_error(section + ": bin_index out of range");
       std::size_t const nzt = zt.size(), nmt = lnm.size();
+      if (!spline_) {
+        std::vector<double> vals(nd.begin() + b * nzt * nmt,
+                                 nd.begin() + (b + 1) * nzt * nmt);
+        Interp2D const table(lnm, zt, vals, /*bicubic=*/false);
+        for (std::size_t k = 0; k != nk; ++k) {
+          if (lnm_nodes[k] < lnm.front() || lnm_nodes[k] > lnm.back())
+            continue;
+          for (std::size_t q = 0; q != nq; ++q) {
+            if (xs_[q] < zt.front() || xs_[q] > zt.back())
+              continue;
+            double const sz = zbins_(b, xs_[q]);
+            if (sz != 0.0)
+              out[k * nq + q] = table.clamp(lnm_nodes[k], xs_[q]) * sz;
+          }
+        }
+        return out;
+      }
       double const* plane = &*(nd.begin() + b * nzt * nmt);
 
       sel_z_detail::NaturalSplineGrid const sm(lnm), sz(zt);

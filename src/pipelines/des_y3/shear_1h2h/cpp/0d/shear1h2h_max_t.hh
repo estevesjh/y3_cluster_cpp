@@ -57,6 +57,14 @@
 //     DeltaSigma_sel = (2/R^2) int_0^R R' B Sigma dR' - B(R) Sigma(R),
 //     i.e. B weights the aperture nodes — no extra tables.
 //
+// bsel_model = uBsel has an amplitude that depends on (lnM, z):
+//   the table b_lambda/b_lambda_rich_stack (module b_lambda), the richness
+//   integral of S A done upstream, and the kernel is the unit-amplitude
+//   factor 1 + B_sel(R).  The stack is then
+//     O = sum (W2d - W2d_b) D[1] + sum W2d_b D[1 + B_sel],
+//   W2d_b being W2d with b_lambda in place of S, and D the operator above.
+//   The normalisation stays sum W2d.  Needs z_rule = composite.
+//
 // Optional miscentering (miscentering = T): the whole centred profile
 // (max model, Bsel-weighted when on) is translated by a gamma-distributed
 // offset, sigma_b = tau_mis R_lambda(lob_b), and mixed after the stack,
@@ -258,6 +266,27 @@ public:
       w_norm_[b] = norm;
     }
 
+    // Table-amplitude Bsel: W2d_b carries b_lambda(lnM, z) in place of S and
+    // multiplies the profile with the unit-amplitude factor; W2d - W2d_b
+    // multiplies the profile without it.
+    w2d_b_.clear();
+    w2d_raw_.clear();
+    if (bsel_op_ && bsel_op_->model().amplitude_from_table()) {
+      w2d_b_.assign(w2d_.size(), 0.0);
+      w2d_raw_.assign(w2d_.size(), 0.0);
+      for (int b = 0; b != n_bins; ++b) {
+        auto const A = z_rule_.tabulate_rich(
+          s, b, lnm_x_, "b_lambda", "b_lambda_rich_stack");
+        for (std::size_t k = 0; k != N_lnm_; ++k)
+          for (std::size_t q = 0; q != N_z_; ++q) {
+            std::size_t const i = (b * N_lnm_ + k) * N_z_ + q;
+            w2d_b_[i] =
+              lnm_w_[k] * zfac[q] * hmf(lnm_x_[k], z_x_[q]) * A[k * N_z_ + q];
+            w2d_raw_[i] = w2d_[i] - w2d_b_[i];
+          }
+      }
+    }
+
     scrit_inv_bins_.clear();
     if (reduced_shear_enabled_) {
       if (scrit_inv_input_.size() == n_bins_) {
@@ -288,15 +317,20 @@ public:
     double const R = pt[1];
     if (b < 0 || static_cast<std::size_t>(b) >= n_bins_)
       throw std::out_of_range("Shear1h2hMax: bin_index out of range");
-    double const* w2 = &w2d_[static_cast<std::size_t>(b) * N_lnm_ * N_z_];
+    std::size_t const off = static_cast<std::size_t>(b) * N_lnm_ * N_z_;
+    // w2 weights the Bsel-applied profile, w1 (table-amplitude Bsel only)
+    // the profile without Bsel.
+    bool const table_amp = !w2d_b_.empty();
+    double const* w2 = table_amp ? &w2d_b_[off] : &w2d_[off];
+    double const* w1 = table_amp ? &w2d_raw_[off] : nullptr;
     double const lob = lob_centers_[b % lob_centers_.size()];
     double const acc_cen = (profile_method_ == "gauss_legendre")
-                             ? evaluate_gauss_legendre(w2, b, R, lob)
-                             : evaluate_piecewise(w2, b, R, lob);
+                             ? evaluate_gauss_legendre(w2, w1, b, R, lob)
+                             : evaluate_piecewise(w2, w1, b, R, lob);
     double const d_tot = mis_ ? mis_->apply(acc_cen, mis_->evaluate(b, R)) : acc_cen;
     if (!reduced_shear_enabled_)
       return {d_tot};
-    double const s_cen = evaluate_sigma_cen(w2, b, R, lob);
+    double const s_cen = evaluate_sigma_cen(w2, w1, b, R, lob);
     double const s_tot = mis_ ? mis_->apply(s_cen, mis_->evaluate_sigma(b, R)) : s_cen;
     double const sigma_avg = (w_norm_[b] > 0.0) ? (s_tot / w_norm_[b]) : 0.0;
     double const kappa = std::min(sigma_avg * scrit_inv_bins_[b], 0.9);
@@ -449,7 +483,8 @@ private:
   }
 
   double
-  evaluate_piecewise(double const* w2, int b, double R, double lob) const
+  evaluate_piecewise(double const* w2, double const* w1, int b, double R,
+                     double lob) const
   {
     // Per-(bin, R) profile rows: the 1-halo term is z-free (one value
     // per mass node), the 2-halo table row is mass-free (one per z
@@ -501,6 +536,8 @@ private:
             R, b, lob, z_x_[q]);
         }
         acc += wrow[q] * d_val;
+        if (w1)
+          acc += w1[idx] * d_max;
       }
     }
     return acc;
@@ -565,7 +602,8 @@ private:
   // a_j = 4 w_j t_j^3 and B = 1 without bsel.  With bsel this is exactly
   // B DeltaSigma - M_sel / (pi R^2) (integration by parts).
   double
-  evaluate_gauss_legendre(double const* w2, int b, double R, double lob) const
+  evaluate_gauss_legendre(double const* w2, double const* w1, int b, double R,
+                          double lob) const
   {
     std::vector<double> local;
     double const* sig = nullptr;
@@ -598,6 +636,12 @@ private:
       for (std::size_t k = 0; k != N_lnm_; ++k)
         for (std::size_t q = 0; q != N_z_; ++q)
           acc += w2[k * N_z_ + q] * crow[q] * srow[k * N_z_ + q];
+      if (w1) {
+        // Same coefficients with B = 1.
+        double const c1 = slot == 0 ? -1.0 : gl_aperture_weights_[slot - 1];
+        for (std::size_t idx = 0; idx != n_kq; ++idx)
+          acc += w1[idx] * c1 * srow[idx];
+      }
     }
     return acc;
   }
@@ -605,7 +649,8 @@ private:
   // Stacked centred surface density Sigma_cen(b, R), Bsel-weighted when on.
   // Used by reduced_shear = T to form kappa(R) = <Sigma(R)> * scrit_inv_bins[b].
   double
-  evaluate_sigma_cen(double const* w2, int b, double R, double lob) const
+  evaluate_sigma_cen(double const* w2, double const* w1, int b, double R,
+                     double lob) const
   {
     std::vector<double> b_q(N_z_, 1.0);
     BselWall const* T = nullptr;
@@ -638,7 +683,7 @@ private:
         double const* wrow = w2 + k * N_z_;
         double const* srow = sig0 + k * N_z_;
         for (std::size_t q = 0; q != N_z_; ++q)
-          acc += wrow[q] * b_q[q] * srow[q];
+          acc += (wrow[q] * b_q[q] + (w1 ? w1[k * N_z_ + q] : 0.0)) * srow[q];
       }
       return acc;
     }
@@ -648,7 +693,8 @@ private:
       for (std::size_t k = 0; k != N_lnm_; ++k) {
         double const* wrow = w2 + k * N_z_;
         for (std::size_t q = 0; q != N_z_; ++q)
-          acc += wrow[q] * b_q[q] * sigma_core_kq_[k * N_z_ + q];
+          acc += (wrow[q] * b_q[q] + (w1 ? w1[k * N_z_ + q] : 0.0)) *
+                 sigma_core_kq_[k * N_z_ + q];
       }
       return acc;
     }
@@ -658,7 +704,7 @@ private:
     for (std::size_t k = 0; k != N_lnm_; ++k) {
       double const* wrow = w2 + k * N_z_;
       for (std::size_t q = 0; q != N_z_; ++q)
-        acc += wrow[q] * b_q[q] *
+        acc += (wrow[q] * b_q[q] + (w1 ? w1[k * N_z_ + q] : 0.0)) *
                surface_density_value(R, one[k], two[q], k * N_z_ + q);
     }
     return acc;
@@ -678,9 +724,11 @@ private:
   {
     using y3_cluster::Miscentering;
     bool const piecewise = (profile_method_ != "gauss_legendre");
+    bool const table_amp = !w2d_b_.empty();
     Miscentering::Stack const stack{
-      n_bins_, N_lnm_, N_z_, w2d_.data(), &z_x_,
-      bsel_op_ ? &bsel_op_->model() : nullptr};
+      n_bins_, N_lnm_, N_z_, table_amp ? w2d_b_.data() : w2d_.data(), &z_x_,
+      bsel_op_ ? &bsel_op_->model() : nullptr,
+      table_amp ? w2d_raw_.data() : nullptr};
     Miscentering::Profile profile;
     if (piecewise) {
       profile.r_lo = r_core_;
@@ -816,6 +864,7 @@ private:
   std::vector<BselWall> bsel_wall_;     // (bin, wall R)
   std::size_t n_bins_{0};
   std::vector<double> w2d_, bias_kq_;
+  std::vector<double> w2d_b_, w2d_raw_;   // table-amplitude Bsel (see set_sample)
   std::vector<double> r_trans_kq_, c0_trans_kq_, delta_gap_1_kq_, delta_gap_0_kq_;
 
   std::vector<double> wall_radii_, gl_aperture_weights_;

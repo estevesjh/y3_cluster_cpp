@@ -7,7 +7,12 @@ from typing import Any
 import numpy as np
 
 from .BselCostanzi26 import BselCostanzi26, SECTION as COSTANZI_SECTION
+from .uBsel import (uBsel,
+                                SECTION as UBSEL_SECTION)
 from .BselSunayama23 import BselSunayama23, SECTION as SUNAYAMA_SECTION
+
+TAGS = ("Costanzi26", "Sunayama23", "uBsel")
+_TAG_ERROR = "BselModels tag must be Costanzi26, Sunayama23 or uBsel"
 
 
 @dataclass(frozen=True)
@@ -15,15 +20,23 @@ class BselModels:
     """Dispatch one explicit Bsel tag to its validated kernel."""
 
     tag: str
-    model: BselCostanzi26 | BselSunayama23
+    model: BselCostanzi26 | BselSunayama23 | uBsel
 
     def __post_init__(self):
-        if self.tag not in ("Costanzi26", "Sunayama23"):
-            raise ValueError("BselModels tag must be Costanzi26 or Sunayama23")
+        if self.tag not in TAGS:
+            raise ValueError(_TAG_ERROR)
         if self.tag == "Costanzi26" and not isinstance(self.model, BselCostanzi26):
             raise TypeError("Costanzi26 requires a BselCostanzi26 model")
         if self.tag == "Sunayama23" and not isinstance(self.model, BselSunayama23):
             raise TypeError("Sunayama23 requires a BselSunayama23 model")
+        if self.tag == "uBsel" and not isinstance(self.model, uBsel):
+            raise TypeError("uBsel requires a uBsel model")
+
+    @property
+    def amplitude_from_table(self) -> bool:
+        """True when the kernel is the unit-amplitude factor 1 + B_sel(R) and
+        the amplitude is the b_lambda(lnM, z) table of the ``b_lambda`` module."""
+        return self.tag == "uBsel"
 
     @classmethod
     def from_source(cls, source: Any, tag: str, section: str | None = None):
@@ -34,21 +47,24 @@ class BselModels:
         if tag == "Sunayama23":
             return cls(tag, BselSunayama23.from_source(
                 source, SUNAYAMA_SECTION if section is None else section))
-        raise ValueError("BselModels tag must be Costanzi26 or Sunayama23")
+        if tag == "uBsel":
+            return cls(tag, uBsel.from_source(
+                source, UBSEL_SECTION if section is None else section))
+        raise ValueError(_TAG_ERROR)
 
     def __call__(self, R, *, bin_index, lob=None, z=None):
         """Evaluate the selected Bsel model with an explicit wall context."""
-        if self.tag == "Costanzi26":
+        if self.tag in ("Costanzi26", "uBsel"):
             if lob is None or z is None:
-                raise ValueError("Costanzi26 requires lob and z")
+                raise ValueError(f"{self.tag} requires lob and z")
             return self.model(R, lob, z)
         return self.model(R, bin_index)
 
     def derivative(self, R, *, bin_index, lob=None, z=None):
         """Evaluate the selected model derivative."""
-        if self.tag == "Costanzi26":
+        if self.tag in ("Costanzi26", "uBsel"):
             if lob is None or z is None:
-                raise ValueError("Costanzi26 requires lob and z")
+                raise ValueError(f"{self.tag} requires lob and z")
             return self.model.derivative(R, lob, z)
         return self.model.derivative(R, bin_index)
 
@@ -156,6 +172,10 @@ class Shear1h2hMaxSelSunayama23:
 def selected_shear1h2h_max_consumer(source: Any, tag: str,
                                      section: str | None = None):
     """Load the selected consumer without changing the max-model wall API."""
+    if tag == "uBsel":
+        raise ValueError(
+            "uBsel has a mass-dependent amplitude (b_lambda table); "
+            "it is not a local multiplicative profile consumer")
     model = BselModels.from_source(source, tag, section)
     if tag == "Costanzi26":
         return Shear1h2hMaxSelCostanzi26(model.model)

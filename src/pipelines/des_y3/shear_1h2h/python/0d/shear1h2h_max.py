@@ -144,6 +144,26 @@ class Shear1h2hMax:
         self.w2d = np.stack([base * dm.sel_on_grid(sel, b, self.lnm_x, self.z_x)
                              for b in range(self.n_bins)])
 
+        # bsel_model = uBsel: the selection-bias amplitude depends
+        # on the intrinsic richness, so it is integrated over richness
+        # beforehand (module b_lambda) and arrives as a second (lnM, z)
+        # table. With W_b the weights built from b_lambda in place of S,
+        #   stack = sum (W - W_b) D[1] + sum W_b D[1 + Bsel(R)],
+        # D the (linear) Bsel operator; the normalisation stays sum W.
+        self._table_amp = (self._bsel_op is not None
+                           and self._bsel_op.model.amplitude_from_table)
+        self.w2d_b = self.w2d_raw = None
+        if self._table_amp:
+            if not hasattr(sel, "tabulate_rich"):
+                raise RuntimeError(
+                    "Shear1h2hMax: bsel_model = uBsel needs z_rule = "
+                    "composite and the factorised sel_function outputs")
+            b_lambda = s.array("b_lambda", "b_lambda_rich_stack")
+            self.w2d_b = np.stack([
+                base * sel.tabulate_rich(b, self.lnm_x, self.z_x, b_lambda)
+                for b in range(self.n_bins)])
+            self.w2d_raw = self.w2d - self.w2d_b
+
         if self.profile_method == "gauss_legendre":
             self._set_sample_gauss_legendre(s, bias)
         else:
@@ -156,10 +176,14 @@ class Shear1h2hMax:
         if b < 0 or b >= self.n_bins:
             raise IndexError("Shear1h2hMax: bin_index out of range")
         lob = self.lob_centers[b % self.lob_centers.size]
+        # w2: weights of the profile with the Bsel factor; w1: weights of the
+        # profile without it (uBsel only).
+        w2 = self.w2d_b[b] if self._table_amp else self.w2d[b]
+        w1 = self.w2d_raw[b] if self._table_amp else None
         if self.profile_method == "gauss_legendre":
-            acc_cen = self._evaluate_gauss_legendre(self.w2d[b], b, R, lob)
+            acc_cen = self._evaluate_gauss_legendre(w2, w1, b, R, lob)
         else:
-            acc_cen = self._evaluate_piecewise(self.w2d[b], b, R, lob)
+            acc_cen = self._evaluate_piecewise(w2, w1, b, R, lob)
         if self.mis is None:
             return acc_cen
         return self.mis.apply(acc_cen, self.mis.evaluate(b, R))
@@ -204,19 +228,20 @@ class Shear1h2hMax:
             m2d = dm.Bilinear2D(s, "halomodel", "lnm", "z", "m2d_core")(lnm, z)
             self._sigma_core_kq = m2d / (np.pi * self._r_core**2 * 1.0e12)
 
-    def _evaluate_piecewise(self, w2, b, R, lob):
+    def _evaluate_piecewise(self, w2, w1, b, R, lob):
         # Per-(bin, R) profile rows: the 1-halo term is z-free (one value per
         # mass node), the 2-halo table row is mass-free (one per z node).
         one = self._dsigma_nfw(R, self.lnm_x)[:, None]       # (k, 1)
         two = self._dsigma_hh(R, self.z_x)[None, :]          # (1, q)
         d_max = self._excess_surface_density_node(R, one, two)
+        raw = 0.0 if w1 is None else float(np.sum(w1 * d_max))
         if self._bsel_op is not None:
             # For a given (lnM, z): B_sel(R) d_max - M_sel(R) / (pi R^2), with
             # barSigma(<r) from the same piecewise profile.
             d_max = self._bsel_op.apply(
                 d_max, self._mean_surface_density_node, R,
                 bin_index=b, lob=lob, z=self.z_x[None, :])
-        return float(np.sum(w2 * d_max))
+        return float(np.sum(w2 * d_max)) + raw
 
     def _excess_surface_density_node(self, R, one, two):
         """Piecewise DeltaSigma_max(R) on the (lnM, z) node grid:
@@ -278,7 +303,7 @@ class Shear1h2hMax:
         radii = np.concatenate(([R], R * t * t))
         return self._gl_op.surface_density(radii, self.lnm_x, self.z_x)
 
-    def _evaluate_gauss_legendre(self, w2, b, R, lob):
+    def _evaluate_gauss_legendre(self, w2, w1, b, R, lob):
         """DeltaSigma = sum_j a_j B(R t_j^2) Sigma(R t_j^2) - B(R) Sigma(R),
         with a_j = 4 w_j t_j^3 and B = 1 without bsel.  With bsel this is
         exactly B DeltaSigma - M_sel / (pi R^2) (integration by parts)."""
@@ -288,12 +313,14 @@ class Shear1h2hMax:
         t = self._gl_op.aperture_nodes()
         radii = np.concatenate(([R], R * t * t))
         coef = np.concatenate(([-1.0], self._gl_aperture_weights))[:, None]
+        raw = (0.0 if w1 is None else float(np.einsum(
+            "s,skq,kq->", coef[:, 0], sig, w1)))
         if self._bsel_op is not None:
             B = self._bsel_op.model(radii[:, None], bin_index=b, lob=lob,
                                     z=self.z_x[None, :])
             coef = coef * np.broadcast_to(B, (radii.size, self.z_x.size))
         coef = np.broadcast_to(coef, (radii.size, self.z_x.size))
-        return float(np.einsum("sq,skq,kq->", coef, sig, w2))
+        return float(np.einsum("sq,skq,kq->", coef, sig, w2)) + raw
 
     # ---- miscentering -----------------------------------------------------
 
@@ -305,14 +332,16 @@ class Shear1h2hMax:
         from r_sigma[0] with the m2d_core disk below it; gauss_legendre the GL
         projection from MIS_R_LO."""
         bsel = self._bsel_op.model if self._bsel_op is not None else None
+        weights = self.w2d_b if self._table_amp else self.w2d
+        raw = self.w2d_raw if self._table_amp else None
         if self.profile_method != "gauss_legendre":
             self.mis.set_sample(
-                s, weights=self.w2d, z=self.z_x, bsel=bsel,
+                s, weights=weights, weights_raw=raw, z=self.z_x, bsel=bsel,
                 r_lo=self._r_core, r_max=self._r_sigma_hi, core=self._sigma_core_kq,
                 grid=lambda r: np.stack([self._surface_density_node(rm) for rm in r]))
         else:
             self.mis.set_sample(
-                s, weights=self.w2d, z=self.z_x, bsel=bsel,
+                s, weights=weights, weights_raw=raw, z=self.z_x, bsel=bsel,
                 r_lo=self.MIS_R_LO, r_max=np.inf, core=None,
                 grid=lambda r: self._gl_op.surface_density(r, self.lnm_x, self.z_x))
 

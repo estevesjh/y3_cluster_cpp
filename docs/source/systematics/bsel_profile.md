@@ -19,13 +19,17 @@ code changes, so this page can be checked before the pull request is merged.
 |---|---|---|---|
 | `Costanzi26` | `BselCostanzi26.py` (`BselCostanzi26`) | `BselCostanzi26` in `Bsel.hh` | `boost_selection_costanzi26` |
 | `Sunayama23` | `BselSunayama23.py` (`BselSunayama23`) | `BselSunayama23` in `Bsel.hh` | `boost_selection_sunayama23` |
+| `uBsel` | `uBsel.py` (`uBsel`) | `uBsel` in `Bsel.hh` | `boost_selection_ubsel` |
 
 The legacy section names `bsel_profile_costanzi26` and
 `bsel_profile_sunayama23` are still accepted.
 
 `BselModels` in `selection_boost/Bsel.py` and `selection_boost/Bsel.hh` is the shared
-tag dispatcher. It accepts exactly `Costanzi26` or `Sunayama23`; the two
-scientific prescriptions remain separate after dispatch.
+tag dispatcher. It accepts exactly `Costanzi26`, `Sunayama23` or
+`uBsel`; the prescriptions remain separate after dispatch.
+`uBsel` differs from the other two in one respect: its amplitude
+is not a number but a table in $(M, z)$, described in the section
+"uBsel selection bias" below.
 
 The Costanzi26 correction is the smooth form from Costanzi et al. (2026),
 Appendix C, Eq. (23):
@@ -103,6 +107,108 @@ Measured on the real `des_y3_cpp0d_fast_apriori.ini` block (12 bins ×
 with Costanzi26 and to 0.56% at $R = 5$ Mpc/$h$ with Sunayama23 ($\Pi_0 = 0.45$,
 $R_0 = 3.5$, $c = -0.1$; 2.9% before the split at $R_0$). Python and C++
 agree to ~5e-15 (`piecewise_approx`) and ~1e-7 (`gauss_legendre`).
+
+## uBsel selection bias (`bsel_model = uBsel`)
+
+Here the selection bias of a halo depends on its intrinsic richness
+$\lambda$, through the richness ratio at the threshold,
+$u_{\rm cut} = 2\lambda_{\rm cut}/(\lambda_{\rm cut}+\lambda)$:
+
+$$
+\mathcal B_{\rm sel}(R \mid \lambda_{\rm cut}, \lambda, z)
+ = 1 + b_0 \Big(\frac{\lambda_{\rm cut}}{30}\Big)^{G} H(u_{\rm cut})\,
+   B_{\rm sel}(R),
+\qquad
+B_{\rm sel}(R) = \frac{f(x)}{f(1)},\quad
+f(x) = 1 - e^{-(x/x_0)^a},\quad
+x = \frac{R}{R_\lambda(\lambda_{\rm ob})(1+z)} .
+$$
+
+$H(u_{\rm cut})$ is the mean of $\max(0, u-u_0)$ over the haloes selected
+above the threshold minus its mean over all host haloes, taken over the
+two-Gaussian distribution of $u$ of `selection_model = gaussModel`
+({doc}`sel_function`).
+
+A factor that depends on $\lambda$ cannot be applied after the richness
+integral, which `sel_function` has already done to build
+$S_i(M, z)$. The part that depends on $\lambda$ has no radius in it,
+though, so the same integral is done once more, before the lensing module:
+
+$$
+\int d\lambda\, P(\lambda \mid M, z)
+\big[\mathcal S_i^{\min} \mathcal B_i^{\min}
+   - \mathcal S_i^{\max} \mathcal B_i^{\max}\big]
+ = S_i(M, z) + b_{\lambda,i}(M, z)\, B_{\rm sel}(R),
+$$
+
+$$
+b_{\lambda,i}(M, z) = \int d\lambda\, P(\lambda \mid M, z)
+ \big[\mathcal S_i^{\min} A_i^{\min} - \mathcal S_i^{\max} A_i^{\max}\big],
+\qquad
+A = b_0 \Big(\frac{\lambda_{\rm cut}}{30}\Big)^{G} H(u_{\rm cut}).
+$$
+
+The module `b_lambda`
+(`src/pipelines/systematics/selection_richness/python/b_lambda.py`)
+tabulates $b_{\lambda,i}(M, z)$ on the grid of `sel_function` and writes
+`b_lambda/b_lambda_rich_stack`, the counterpart of
+`sel_function/S_rich_stack`. `Shear1h2hMax` reads it through the same
+true-redshift rule (same photo-z factor and seam) and builds a second set
+of weights $W_b$ with $b_\lambda$ in place of $S$. Because the Bsel
+operator $\mathcal D$ is linear in its radial factor,
+
+$$
+\text{stack}_i(R) = \sum_{k,q} (W - W_b)\,\mathcal D[1]
+                  + \sum_{k,q} W_b\,\mathcal D[1 + B_{\rm sel}(R)],
+$$
+
+with the normalisation unchanged ($\sum W$). The same split is carried
+through the miscentred profile and the reduced-shear $\Sigma$.
+
+```ini
+[pipeline]
+modules = ... sel_function b_lambda NumCountsSel Shear1h2hMax ...
+
+[sel_function]
+selection_model = gaussModel
+
+[b_lambda]
+file = ${Y3_CLUSTER_CPP_DIR}/src/pipelines/systematics/selection_richness/python/b_lambda.py
+
+[Shear1h2hMax]
+bsel = T
+bsel_model = uBsel
+```
+
+The five numbers live in the values file and can be sampled like any
+other parameter:
+
+```ini
+[boost_selection_ubsel]
+b0 = 5.46     ; amplitude            -> b_lambda
+G  = 0.57     ; slope in lam_cut/30  -> b_lambda
+u0 = 1.085    ; pivot in u           -> b_lambda
+a  = 1.28     ; radial exponent      -> Bsel(R)
+x0 = 0.50     ; radial scale         -> Bsel(R)
+```
+
+These are the surface-density fit to the Buzzard QE v2.2 threshold stacks
+(one mock). `paper_baseline.ini` and `buzzard_qe_v22_baseline.ini` carry
+the `[b_lambda]` section but leave it out of the module list.
+
+Requirements and limits:
+
+- `selection_model = gaussModel` (the module stops otherwise) and
+  `z_rule = composite` (the default).
+- Not available in `Shear1h2hMaxTomo`, the 3D module, the explicit-GL
+  Python module, or with `mis_method = cuhre`; each stops with a message.
+- Cost on the paper-baseline grid ($192\times128$): `b_lambda` 34 ms per
+  sample; `Shear1h2hMax` 112 ms, against
+  92 ms with `Costanzi26` and 53 ms with `bsel = F` (miscentering on).
+- Checked in `test/b_lambda.test.py` (table against direct quadrature) and
+  `test/shear1h2h_max.test.py` (`TestUBselSelectionBias`: Python
+  against C++, $b_0 = 0$ against `bsel = F`, and a table proportional to
+  $S$ against the plain operator).
 
 ## CosmoSIS configuration
 
@@ -188,7 +294,7 @@ result is in `out/shear1h2h_max/vals.txt`.
 | Option | Meaning | Required when |
 |---|---|---|
 | `bsel` | Enables the tagged Bsel profile | Optional; defaults to `F` |
-| `bsel_model` | Model tag: `Costanzi26` or `Sunayama23` | `bsel = T` |
+| `bsel_model` | Model tag: `Costanzi26`, `Sunayama23` or `uBsel` | `bsel = T` |
 | `lob_centers` | Richness centres for Costanzi26 scale $R_\lambda(\lambda_{\rm ob})$ | Defaults to `25 37.5 52.5 130` |
 
 Configuration errors should be explicit: an unknown tag, a missing
@@ -201,8 +307,10 @@ silently falling back to the unselected profile.
 
 - `BselCostanzi26.__call__`, `derivative`, `from_source`, and `validate_wall`.
 - `BselSunayama23.__call__`, `derivative`, `from_source`, and `validate_wall`.
-- `BselModels.from_source`, `__call__`, `derivative`, and `break_radius`
-  for explicit tag dispatch.
+- `uBsel.__call__` (the factor $1 + B_{\rm sel}(R)$), `shape`,
+  `derivative`, and `from_source`.
+- `BselModels.from_source`, `__call__`, `derivative`, `break_radius`, and
+  `amplitude_from_table` for explicit tag dispatch.
 - `BselDeltaSigmaOperator.apply(delta_sigma, mean_sigma_fn, R, ...)` — the
   non-local $\Delta\Sigma$ operator used by `Shear1h2hMax`.
 - `Shear1h2hMaxSelCostanzi26` / `Shear1h2hMaxSelSunayama23` — multiply-only

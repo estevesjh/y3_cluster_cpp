@@ -370,6 +370,11 @@ add_test(
   NAME sel_function_test
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/sel_function.test.py
   )
+# b_lambda(M, z): the selection-bias amplitude table of bsel_model = uBsel.
+add_test(
+  NAME b_lambda_test
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/b_lambda.test.py
+  )
 
 # Full-pipeline regression against the pre-refactor implementation.  This
 # checks both S_stack precision and warmed-up per-sample runtime; it skips

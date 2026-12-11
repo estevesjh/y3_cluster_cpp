@@ -131,6 +131,15 @@ class MiscenteringOperator:
         grid.scatter(0.5 * np.log(r2), coef[:, None] * w, row)
         return row
 
+    def surface_density_row(self, R, sigma, grid):
+        """(D5): Sigma_mis(R) = row @ Sigma(grid.r)."""
+        if self.max_ring_radius(R, sigma) > grid.r_hi * (1.0 + 1.0e-12):
+            raise ValueError("MiscenteringOperator: radial grid ends below 2 R + x_max sigma")
+        r2, w = self._ring_nodes(R, sigma)
+        row = np.zeros(grid.row_size)
+        grid.scatter(0.5 * np.log(r2), w, row)
+        return row
+
     def apply(self, o_cen, o_mis):
         """(E4)"""
         return (1.0 - self.f_mis) * o_cen + self.f_mis * o_mis
@@ -185,8 +194,11 @@ class Miscentering:
                    n_aperture=opt(options.get_int, "n_mis_aperture", 32),
                    n_r=opt(options.get_int, "n_r_mis", 1024))
 
-    def set_sample(self, source, *, weights, z, bsel, r_lo, r_max, core, grid):
+    def set_sample(self, source, *, weights, z, bsel, r_lo, r_max, core, grid,
+                   weights_raw=None):
         """weights: W (b, k, q); z: z nodes; bsel: BselModels or None;
+        weights_raw: optional weights (b, k, q) of the profile WITHOUT the
+        Bsel factor, added to the stack (bsel_model = uBsel);
         r_lo / r_max: profile grid floor / validity; core: (k, q) uniform-disk
         Sigma below r_lo or None; grid(r) -> Sigma (m, k, q) for radii r."""
         op = MiscenteringOperator.from_source(
@@ -214,6 +226,8 @@ class Miscentering:
                 gq[b] *= np.broadcast_to(bsel(
                     r_rows[:, None], bin_index=b, lob=self.lob[b % self.lob.size],
                     z=np.asarray(z)[None, :]), gq[b].shape)
+        if weights_raw is not None:
+            gq += np.einsum("bkq,mkq->bmq", weights_raw, sigma)
         self.g = gq.sum(axis=2)                                              # (b, m)
         self.op = op
 

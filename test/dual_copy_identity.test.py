@@ -214,6 +214,36 @@ class TestSelFunctionCopiesAgree(unittest.TestCase, _SelFunctionPairMixin):
         cb = self.b._cdf_lob_stacked(edges, *pb)
         self.assertTrue(np.array_equal(np.asarray(ca), np.asarray(cb)))
 
+    def test_gauss_model_selection_agrees(self):
+        ltr = np.geomspace(3.0, 400.0, 60)
+        z = np.linspace(0.05, 0.80, 31)
+        z_edges = np.array([0.20, 0.35, 0.50, 0.65])
+        edges = [20.0, 30.0, 45.0, 60.0, 200.0]
+        model = dict(zip(
+            self.a.GAUSS_MODEL_NAMES,
+            (np.array(v) for v in (
+                [0.07, 0.07, 0.13], [0.31, 0.44, 0.20], [1.02, 0.95, 0.90],
+                [0.06, 0.02, -0.02], [0.21, 0.18, 0.18], [0.26, 0.34, 0.39],
+                [0.61, 0.62, 0.60], [0.04, 0.07, 0.07], [2.1, 2.1, 2.1]))))
+        self.assertEqual(self.a.GAUSS_MODEL_NAMES, self.b.GAUSS_MODEL_NAMES)
+        self.assertEqual(self.a.GAUSS_MODEL_SECTION,
+                         self.b.GAUSS_MODEL_SECTION)
+        nodes = ltr[None, None, :] * np.ones((2, z.size, 1))
+        for cdf_a, cdf_b in zip(
+                self.a._gauss_model_cdf_stacked(
+                    nodes, self.a._gauss_model_z_weights(z, z_edges),
+                    self.a._gauss_model_prepare(model, edges)),
+                self.b._gauss_model_cdf_stacked(
+                    nodes, self.b._gauss_model_z_weights(z, z_edges),
+                    self.b._gauss_model_prepare(model, edges))):
+            np.testing.assert_array_equal(cdf_a, cdf_b)
+            np.testing.assert_allclose(
+                1.0 - cdf_a[0, 15, 30],
+                self.a._gauss_model_selection(
+                    edges[0], ltr[30],
+                    **{n: v[1] for n, v in model.items()}), atol=1e-10)
+            break
+
     def test_redshift_kernel_agrees(self):
         for zob_min, zob_max, sigma_z in ((0.20, 0.35, 0.02),
                                           (0.35, 0.50, 0.03),
